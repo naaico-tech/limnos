@@ -14,8 +14,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
-from auth import need
+from auth import need, session_token
 from db import DB, audit, connect
+from lake import lake_tables, run_query
 from web import bad, done, page
 
 env = os.environ
@@ -201,7 +202,9 @@ SELECT n.nspname AS schema, c.relname AS name,
        CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table'
                       ELSE 'table' END AS kind,
        CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint END AS rows,
-       (SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) FROM pg_attribute a
+       (SELECT json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+                                          'key', coalesce(a.attnum = ANY (i.indkey), false)) ORDER BY a.attnum)
+        FROM pg_attribute a LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS columns
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
@@ -242,35 +245,41 @@ def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors
         error = (str(e).strip().splitlines() or [type(e).__name__])[0]
     conn.execute("UPDATE control.connectors SET checked_at = now(), check_error = %s WHERE id = %s", [error, cid])
     picked = {tuple(t) for t in c["tables"]} if c["tables"] is not None else None
+    imported = {(r["source_schema"], r["source_table"]): r for r in conn.execute(
+        "SELECT source_schema, source_table, lake_schema, lake_table, rows, error, imported_at FROM control.imports "
+        "WHERE connector = %s", [c["name"]]).fetchall()}
     for t in tables:
         t["key"] = json.dumps([t["schema"], t["name"]])
         t["picked"] = picked is None or (t["schema"], t["name"]) in picked
+        t["imported"] = imported.get((t["schema"], t["name"]))
     gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
     return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
                 tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
-                error=error)
+                error=error, lake_schema="src_" + c["name"])
 
 
 @router.post("/connectors/{cid}/tables")
 async def pick_tables(request: Request, cid: int, user=need("connectors.manage")):
     """Mount every table the login can read (mode=all), or only the tables ticked (each a JSON [schema, table])."""
     form = await request.form()
-    if form.get("mode") == "all":
-        tables = None
-    else:
-        tables = []
-        for v in form.getlist("table"):
-            try:
-                t = json.loads(v)
-            except (TypeError, ValueError):
-                bad("A picked table is not valid")
-            if not (isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) and 0 < len(x) <= 63 for x in t)):
-                bad("A picked table is not valid")
-            tables.append(t)
-        if len(tables) > BROWSE_LIMIT:
-            bad(f"Pick at most {BROWSE_LIMIT} tables, or mount them all")
-        tables = sorted(map(list, {tuple(t) for t in tables}))
+    tables = None if form.get("mode") == "all" else ticked(form)
     return await run_in_threadpool(save_tables, request, cid, tables, user)
+
+
+def ticked(form):
+    """The tables ticked on the Tables page, each a JSON [schema, table], checked, sorted and each once."""
+    tables = []
+    for v in form.getlist("table"):
+        try:
+            t = json.loads(v)
+        except (TypeError, ValueError):
+            bad("A picked table is not valid")
+        if not (isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) and 0 < len(x) <= 63 for x in t)):
+            bad("A picked table is not valid")
+        tables.append(t)
+    if len(tables) > BROWSE_LIMIT:
+        bad(f"Pick at most {BROWSE_LIMIT} tables, or mount them all")
+    return sorted(map(list, {tuple(t) for t in tables}))
 
 
 def save_tables(request, cid, tables, user):
@@ -283,6 +292,84 @@ def save_tables(request, cid, tables, user):
         audit(conn, user["username"], "connector.tables", c["name"],
               tables="all" if tables is None else [".".join(t) for t in tables])
     return done(request, f"/connectors/{cid}/tables", ok=True)
+
+
+def quoted(*parts):
+    return ".".join('"' + p.replace('"', '""') + '"' for p in parts)
+
+
+def lake_name(schema, table):
+    """A source table's name in the lake: its own, prefixed with its schema unless that is public."""
+    return table if schema == "public" else f"{schema}_{table}"
+
+
+@router.post("/connectors/{cid}/import")
+async def import_tables(request: Request, cid: int, user=need("connectors.manage")):
+    """Copy the ticked tables of a source into one lake schema (src_<source> unless another is given)."""
+    form = await request.form()
+    return await run_in_threadpool(run_import, request, cid, ticked(form), (form.get("schema") or "").strip(), user)
+
+
+def run_import(request, cid, tables, schema, user):
+    """Each table is one CREATE OR REPLACE TABLE … AS, sent through the coordinator as the signed-in user, so their
+    grants and the statement log apply as for any query. A failure stops at that table; the ones before it stay.
+    An import replaces only lake tables it made itself, as control.imports records them."""
+    # shortcut: runs inside the request, so the browser waits for the whole copy; move it to a run for big tables.
+    if not tables:
+        bad("Tick at least one table to import")
+    with connect() as conn:
+        c = conn.execute("SELECT name, type, role, tables FROM control.connectors WHERE id = %s", [cid]).fetchone()
+        if not c:
+            raise HTTPException(404, "No such connector")
+        if c["type"] != "postgres" or c["role"] != "source":
+            bad("Only PostgreSQL sources can be imported")
+        schema = schema or "src_" + c["name"]
+        if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
+            bad("The lake schema must be lowercase letters, digits and underscores")
+        if c["tables"] is not None and (unmounted := [t for t in tables if t not in c["tables"]]):
+            bad("Mount these first, by ticking them and saving: " + ", ".join(".".join(t) for t in unmounted))
+        targets = [(s, t, lake_name(s, t)) for s, t in tables]
+        if len({n.lower() for *_, n in targets}) < len(targets):
+            bad("Two of these tables would get the same name in the lake")
+        made = {r["lake_table"].lower(): r for r in conn.execute(
+            "SELECT connector, source_schema, source_table, lake_table FROM control.imports WHERE lake_schema = %s",
+            [schema]).fetchall()}
+        try:
+            existing = {r["table_name"].lower() for r in lake_tables() if r["schema_name"].lower() == schema}
+        except Exception as e:
+            raise HTTPException(502, "Could not read the lake: " + str(e).splitlines()[0])
+        for s, t, n in targets:
+            m = made.get(n.lower())
+            if (m and (m["connector"], m["source_schema"], m["source_table"]) != (c["name"], s, t)) or \
+                    (not m and n.lower() in existing):
+                raise HTTPException(409, f"lake.{schema}.{n} exists and wasn't imported from {c['name']}.{s}.{t}, "
+                                         "so it won't be replaced: give another lake schema")
+        token = session_token(conn, request, user)
+        try:
+            run_query(token, f"CREATE SCHEMA IF NOT EXISTS {quoted('lake', schema)}")
+        except Exception as e:
+            bad(f"Could not create lake.{schema}: " + str(e).splitlines()[0])
+        results = []
+        for s, t, n in targets:
+            target = quoted("lake", schema, n)
+            try:
+                run_query(token, f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {quoted(c['name'], s, t)}")
+                rows, error = run_query(token, f"SELECT count(*) FROM {target}")[1][0][0], None
+            except Exception as e:
+                rows, error = None, (str(e).strip().splitlines() or [type(e).__name__])[0]
+            # A failed run keeps the last good row count and time: CREATE OR REPLACE left that copy in place.
+            conn.execute("INSERT INTO control.imports (connector, source_schema, source_table, lake_schema, lake_table, "
+                         "rows, error, imported_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                         "ON CONFLICT (lake_schema, lake_table) DO UPDATE SET error = EXCLUDED.error, "
+                         "imported_by = EXCLUDED.imported_by, rows = coalesce(EXCLUDED.rows, control.imports.rows), "
+                         "imported_at = CASE WHEN EXCLUDED.error IS NULL THEN now() ELSE control.imports.imported_at END",
+                         [c["name"], s, t, schema, n, rows, error, user["username"]])
+            results.append({"source": f"{s}.{t}", "lake": f"lake.{schema}.{n}", "rows": rows, "error": error})
+            if error:
+                break
+        audit(conn, user["username"], "connector.import", c["name"], schema=schema,
+              tables=[r["lake"] for r in results if not r["error"]], failed=[r["lake"] for r in results if r["error"]])
+    return done(request, f"/connectors/{cid}/tables", results=results)
 
 
 @router.post("/connectors/{cid}/delete")

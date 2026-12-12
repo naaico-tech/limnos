@@ -20,18 +20,31 @@ connector a schema.</p>{% endif %}
   </fieldset>
   <table data-table>
     <thead><tr><th data-orderable="false"><input type="checkbox" id="every" aria-label="Tick every table shown"></th>
-      <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns</th></tr></thead>
+      <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns (key in bold)</th><th>In lake</th></tr></thead>
     <tbody>
     {% for t in tables %}
     <tr><td><input type="checkbox" name="table" value="{{ t.key }}"{% if t.picked %} checked{% endif %} aria-label="Mount {{ t.schema }}.{{ t.name }}"></td>
         <td>{{ t.schema }}</td><td>{{ t.name }}</td><td>{{ t.kind }}</td>
         <td class="num">{{ '{:,}'.format(t.rows) if t.rows is not none else '' }}</td>
-        <td class="muted">{{ t.columns|default('', true)|truncate(120) }}</td></tr>
+        <td>{% for c in (t.columns or [])[:8] %}{% if c.key %}<strong><code>{{ c.name }}</code></strong>{% else %}<code>{{ c.name }}</code>{% endif %}
+          <span class="muted">{{ c.type }}</span>{{ ', ' if not loop.last }}{% endfor %}{% if t.columns and t.columns|length > 8 %}<span class="muted">, {{ t.columns|length - 8 }} more</span>{% endif %}</td>
+        <td>{% set i = t.imported %}{% if i and i.rows is not none %}<a href="/data/lake/{{ i.lake_schema | urlencode }}/{{ i.lake_table | urlencode }}"><code>{{ i.lake_schema }}.{{ i.lake_table }}</code></a>
+          <span class="muted">{{ '{:,}'.format(i.rows) }} rows, <time>{{ i.imported_at.strftime('%Y-%m-%d %H:%M') }}</time></span>{% endif %}
+          {% if i and i.error %}<span class="error">Last import failed: {{ i.error }}</span>{% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>
   {% if not tables %}<p class="muted">The login can't read any table{% if connector.options.schema %} in that schema{% endif %}.</p>{% endif %}
   <button>Save</button> <a href="/connectors">Back to connectors</a>
+  <fieldset>
+    <legend>Import into the lake</legend>
+    <p class="muted">Copies the ticked tables into one lake schema, through the coordinator as you, so your grants apply: you need write on
+    that schema. Each copy replaces the last one. A table outside the public schema is named <code>&lt;schema&gt;_&lt;table&gt;</code>.
+    Tables must be mounted first: tick them and Save. Its files go under that schema's own folder in the lake's bucket.</p>
+    <label for="lake-schema">Lake schema</label>
+    <input type="text" id="lake-schema" name="schema" value="{{ lake_schema }}" pattern="[a-z_][a-z0-9_]{0,62}" spellcheck="false" autocomplete="off">
+    <button formaction="/connectors/{{ connector.id }}/import">Import ticked tables</button>
+  </fieldset>
 </form>
 {% endif %}
 {% endblock %}

@@ -8,11 +8,9 @@ table). Personal tokens let users connect SQL clients to the gateway, which read
 and grants from these tables itself. Each project runs as its own service account, a user that
 can't sign in, whose grants the worker checks before it starts a run.
 """
-import base64
 import hashlib
 import hmac
 import io
-import math
 import os
 import secrets
 import threading
@@ -37,10 +35,10 @@ from starlette.middleware.sessions import SessionMiddleware
 import cron
 from auth import (
     COOKIE, DUMMY_HASH, MUST_CHANGE, OIDC_GROUPS_CLAIM, OIDC_ISSUER, OIDC_ROLE_MAP, ROLES, hasher, need,
-    oauth, sha, sso_sign_in, start_session,
+    oauth, session_token, sso_sign_in, start_session,
 )
 from db import DB, MIGRATE, SCHEMA, audit, connect, gateway_role, lock
-from lake import lake_query, lake_tables, lit, s3
+from lake import QUERY_ROWS, lake_query, lake_tables, lit, run_query, s3, shown
 from routes import connectors, projects, roles, users
 from routes.projects import RUNS, add_service_account, manifest_graph, sees_project
 from web import bad, done, page, templates, wants_json
@@ -353,9 +351,13 @@ def sources_for(conn, user):
     except Exception as e:
         error = str(e).splitlines()[0]
     manage = "connectors.manage" in user["perms"]
+    in_lake = {(r["connector"], r["source_schema"], r["source_table"]): f'{r["lake_schema"]}.{r["lake_table"]}'
+               for r in conn.execute("SELECT connector, source_schema, source_table, lake_schema, lake_table "
+                                     "FROM control.imports WHERE rows IS NOT NULL").fetchall()}
     for s in sources:
         s["mount"] = mounts.get(s["name"])
-        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v} for k, v in columns.get(s["name"], {}).items()]
+        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v, "in_lake": in_lake.get((s["name"], *k))}
+                       for k, v in columns.get(s["name"], {}).items()]
         if not manage:  # errors can name the host and login
             del s["checked_at"], s["check_error"]
             if s["mount"]:
@@ -467,7 +469,11 @@ def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str
     tab = tab if tab in TABLE_TABS else "columns"
     out = {"catalog": catalog, "schema": schema, "table": table, "kind": kind, "readable": readable, "columns": columns,
            "tab": tab, "snapshots": [], "error": None, "preview": None, "preview_error": None, "lineage": None,
-           "lineage_error": None}
+           "lineage_error": None, "imported": None}
+    if catalog == "lake" and readable:
+        out["imported"] = conn.execute(
+            "SELECT connector, source_schema, source_table, rows, error, imported_by, imported_at FROM control.imports "
+            "WHERE lake_schema = %s AND lower(lake_table) = lower(%s)", [schema, table]).fetchone()
     if catalog == "lake" and kind == "table":
         try:
             # A snapshot's changes name the table as schema.table when it is created and by its DuckLake
@@ -533,46 +539,6 @@ def table_lineage(conn, user, schema, table):
 
 
 # ---------- the Queries page: SQL as the signed-in user ----------
-
-QUERY_ROWS = 1000  # rows the page shows; the rest of a result is never fetched
-
-
-def session_token(conn, request, user):
-    """The signed-in session's own personal token for the gateway, so the user's grants apply exactly as for a
-    SQL client and never the break-glass token. It is derived from the session cookie, so it is never stored,
-    and its row is tied to the session: sign-out, expiry or disabling the user removes it."""
-    cookie = request.cookies[COOKIE]
-    token = "dh_" + base64.urlsafe_b64encode(
-        hmac.new(cookie.encode(), b"limnos queries page", hashlib.sha256).digest()).decode().rstrip("=")
-    name = "Queries page, signed-in session"
-    with conn.transaction():
-        if conn.execute("INSERT INTO control.api_tokens (user_id, name, token_hash, hint, session_hash, expires_at) "
-                        "SELECT %s, %s, %s, %s, token_hash, expires_at FROM control.sessions WHERE token_hash = %s "
-                        "ON CONFLICT (token_hash) DO NOTHING RETURNING id",
-                        [user["id"], name, sha(token), token[:7], sha(cookie)]).fetchone():
-            audit(conn, user["username"], "token.create", user["username"], name=name)
-    return token
-
-
-def shown(value):
-    """A result value as the page and JSON can show it."""
-    if value is None or isinstance(value, (bool, int, str)) or isinstance(value, float) and math.isfinite(value):
-        return value
-    return str(value)
-
-
-def run_query(token, sql):
-    """Run sql through the gateway with token. Returns (column names, up to QUERY_ROWS rows, whether there were more)."""
-    with flightsql.connect(env["GATEWAY_URI"], autocommit=True, db_kwargs={
-            "adbc.flight.sql.authorization_header": f"Bearer {token}"}) as c, c.cursor() as cur:
-        cur.execute(sql)
-        reader, rows = cur.fetch_record_batch(), []
-        for batch in reader:
-            rows.extend(zip(*(col.to_pylist() for col in batch.columns)))
-            if len(rows) > QUERY_ROWS:
-                break
-        return reader.schema.names, [[shown(v) for v in r] for r in rows[:QUERY_ROWS]], len(rows) > QUERY_ROWS
-
 
 HISTORY_ROWS = 100
 

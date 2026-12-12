@@ -227,3 +227,22 @@ def keep_one_admin(conn, uid):
                           "WHERE r.role = 'platform_admin' AND NOT u.disabled AND u.id <> %s", [uid]).fetchone()["n"]
     if not others:
         raise HTTPException(409, "This is the last platform admin: add another one first")
+
+
+TOKEN_MAX_MINUTES = 366 * 24 * 60
+
+
+def issue_token(conn, actor, uid, username, name, expires_minutes):
+    name = name.strip()
+    if not name or len(name) > 100:
+        bad("Give the token a name of up to 100 characters")
+    if expires_minutes is not None and not 1 <= expires_minutes <= TOKEN_MAX_MINUTES:
+        bad("A token expires after 1 minute to 366 days, or never")
+    token = "dh_" + secrets.token_urlsafe(32)
+    with conn.transaction():
+        row = conn.execute("INSERT INTO control.api_tokens (user_id, name, token_hash, hint, expires_at) "
+                           "VALUES (%s, %s, %s, %s, now() + make_interval(mins => %s)) RETURNING id, expires_at",
+                           [uid, name, sha(token), token[:7], expires_minutes]).fetchone()
+        audit(conn, actor, "token.create", username, token=row["id"], name=name,
+              **({"minutes": expires_minutes} if expires_minutes else {}))
+    return {"id": row["id"], "name": name, "token": token, "expires_at": row["expires_at"]}  # shown once, never stored

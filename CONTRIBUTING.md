@@ -42,6 +42,17 @@ Words you'll meet in the code and docs:
 - **Break-glass token**: the gateway's admin token, with full SQL access and no grant checks. Tests use it; people use personal tokens.
 - **Pin**: a dbt model's transaction held on one Quack server from `BEGIN` to `COMMIT`.
 
+### Where code goes in `control/`
+
+The gateway keeps one file per concern; the control plane is moving to the same layout. Put new code in the file for its concern, and import from the files above it in this table, never below:
+
+| File | What goes there |
+|---|---|
+| `db.py` | The control tables (`SCHEMA`), the database connection and the `DB` request dependency, advisory locks, the audit log, the gateway's own login |
+| `web.py` | Answering a request: `page()` for HTML or JSON, `done()` after a change, `bad()` for a 400 |
+| `auth.py` | Who is asking: sessions, tokens, `need()`, permissions and built-in roles, passwords, single sign-on |
+| `app.py` | Start-up and background jobs, and the routes that haven't moved to their own file yet |
+
 ## Development setup
 
 You need:

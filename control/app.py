@@ -29,15 +29,11 @@ from urllib.parse import quote, urlsplit
 
 import adbc_driver_flightsql.dbapi as flightsql
 import psycopg
-from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-from authlib.integrations.starlette_client import OAuth
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
-from fastapi.templating import Jinja2Templates
-from psycopg import sql as pgsql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pyarrow import csv as pacsv
@@ -46,287 +42,19 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 import cron
+from auth import (
+    COOKIE, DUMMY_HASH, MUST_CHANGE, OIDC_GROUPS_CLAIM, OIDC_ISSUER, OIDC_ROLE_MAP, PERMISSIONS, ROLES, USERS,
+    check_password, clean_username, hasher, keep_one_admin, need, oauth, own_project, perms_of, sha, sso_sign_in,
+    start_session,
+)
+from db import DB, MIGRATE, SCHEMA, audit, connect, gateway_role, lock
+from web import bad, done, page, templates, wants_json
 
 env = os.environ
-DSN = env["PG_DSN"]
-COOKIE = "limnos_session"
-SESSION_HOURS = 12
-MUST_CHANGE = "Change your password first"
-hasher = PasswordHasher()
-DUMMY_HASH = hasher.hash(secrets.token_hex(16))  # verified against when a user is unknown, to keep timing even
-templates = Jinja2Templates(directory=Path(__file__).with_name("templates"))
-
-PERMISSIONS = {
-    "view": "View runs, the lake and dashboards",
-    "sql.run": "Run SQL",
-    "runs.trigger": "Run and retry projects",
-    "projects.manage": "Create projects and schedules",
-    "connectors.manage": "Add and change connectors",
-    "users.manage": "Manage users and roles",
-    "audit.view": "View the audit log",
-    "platform.admin": "Grant, remove or change platform admins",
-}
-# shortcut: dbt.manage became projects.manage; a control plane of the earlier version can still write the old
-# name into a built-in role during a rolling upgrade, so both count. Drop after one release.
-RENAMED = {"dbt.manage": "projects.manage"}
 
 
-def perms_of(names):
-    return {RENAMED.get(n, n) for n in names}
 
 
-# Built-in roles, copied into control.roles at start-up. Roles only add access; there are no deny
-# rules. Custom roles are made in the panel; only built-in Platform admin carries platform.admin.
-ROLES = {
-    "platform_admin": ("Platform admin", set(PERMISSIONS)),
-    "security_admin": ("Security admin", {"users.manage", "audit.view", "view"}),
-    "data_engineer": ("Data engineer", {"projects.manage", "runs.trigger", "sql.run", "view"}),
-    "analyst": ("Analyst", {"sql.run", "view"}),
-    "viewer": ("Viewer", {"view"}),
-}
-
-# Every control table. The control plane owns them; workers wait for them (see worker/worker.py).
-SCHEMA = """
-CREATE SCHEMA IF NOT EXISTS control;
-CREATE TABLE IF NOT EXISTS control.projects (
-    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name          text NOT NULL UNIQUE,
-    git_url       text NOT NULL,
-    git_ref       text NOT NULL DEFAULT 'main',
-    -- becomes a schema name in the lake, so it must be a plain identifier
-    target_schema text NOT NULL CHECK (target_schema ~ '^[a-z_][a-z0-9_]*$'),
-    created_at    timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS control.runs (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    project_id  bigint NOT NULL REFERENCES control.projects (id),
-    status      text NOT NULL DEFAULT 'queued'
-                CHECK (status IN ('queued', 'running', 'success', 'failed')),
-    queued_at   timestamptz NOT NULL DEFAULT now(),
-    started_at  timestamptz,
-    finished_at timestamptz,
-    worker      text,
-    log         text,
-    results     jsonb
-);
-CREATE INDEX IF NOT EXISTS runs_queued ON control.runs (queued_at, id) WHERE status = 'queued';
-CREATE TABLE IF NOT EXISTS control.workers (
-    worker     text PRIMARY KEY,
-    versions   jsonb NOT NULL,  -- the DuckDB and dbt versions it runs, for the admin panel's Settings page
-    started_at timestamptz NOT NULL DEFAULT now()
-);
-ALTER TABLE control.runs
-    ADD COLUMN IF NOT EXISTS artifact_prefix text,  -- s3://bucket/runs/<id>/
-    ADD COLUMN IF NOT EXISTS artifacts text[],      -- the file names under it
-    ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;  -- the running worker touches it every few seconds
-CREATE INDEX IF NOT EXISTS runs_running ON control.runs (project_id) WHERE status = 'running';
--- What runs a project: a worker claims only the kinds it runs.
-ALTER TABLE control.projects ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'dbt';
-ALTER TABLE control.runs
-    ADD COLUMN IF NOT EXISTS requested_by text,
-    ADD COLUMN IF NOT EXISTS retry_of bigint REFERENCES control.runs (id);
-CREATE TABLE IF NOT EXISTS control.users (
-    id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    username             text NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
-    password_hash        text NOT NULL,
-    must_change_password boolean NOT NULL DEFAULT true,
-    disabled             boolean NOT NULL DEFAULT false,
-    created_at           timestamptz NOT NULL DEFAULT now()
-);
-ALTER TABLE control.users
-    ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'service'));
-ALTER TABLE control.users ADD COLUMN IF NOT EXISTS oidc_subject text UNIQUE;  -- set for single sign-on accounts
-CREATE TABLE IF NOT EXISTS control.roles (
-    name        text PRIMARY KEY CHECK (name ~ '^[a-z][a-z0-9_]{0,62}$'),
-    label       text NOT NULL,
-    permissions text[] NOT NULL DEFAULT '{}',
-    builtin     boolean NOT NULL DEFAULT false
-);
-CREATE TABLE IF NOT EXISTS control.user_roles (
-    user_id bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,
-    role    text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
-    PRIMARY KEY (user_id, role)
-);
-CREATE TABLE IF NOT EXISTS control.data_grants (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    role        text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
-    schema_name text NOT NULL,
-    table_name  text,  -- NULL: the whole schema
-    privilege   text NOT NULL CHECK (privilege IN ('read', 'write')),  -- write includes read
-    UNIQUE NULLS NOT DISTINCT (role, schema_name, table_name, privilege)
-);
-CREATE TABLE IF NOT EXISTS control.api_tokens (
-    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id    bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,
-    name       text NOT NULL,
-    token_hash bytea NOT NULL UNIQUE,  -- sha256 of the token; the token is shown once and never stored
-    hint       text NOT NULL,          -- its first characters, to tell tokens apart
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-ALTER TABLE control.projects ADD COLUMN IF NOT EXISTS service_user_id bigint REFERENCES control.users (id);
--- Kept in the clear: verifying GitHub's HMAC signature needs the secret itself.
-ALTER TABLE control.projects ADD COLUMN IF NOT EXISTS webhook_secret text;
-CREATE TABLE IF NOT EXISTS control.webhook_deliveries (
-    project_id  bigint NOT NULL REFERENCES control.projects (id),
-    delivery    text NOT NULL,  -- the delivery's id, so a redelivered push queues no second run
-    received_at timestamptz NOT NULL DEFAULT now(),
-    run_id      bigint REFERENCES control.runs (id),
-    PRIMARY KEY (project_id, delivery)
-);
-CREATE TABLE IF NOT EXISTS control.sessions (
-    token_hash bytea PRIMARY KEY,  -- sha256 of the cookie value; the token itself is never stored
-    user_id    bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,
-    expires_at timestamptz NOT NULL
-);
--- Set on the token the Queries page uses for one signed-in session; it goes when the session does.
-ALTER TABLE control.api_tokens
-    ADD COLUMN IF NOT EXISTS session_hash bytea REFERENCES control.sessions (token_hash) ON DELETE CASCADE,
-    ADD COLUMN IF NOT EXISTS expires_at   timestamptz,  -- NULL: never; the gateway refuses the token after it
-    ADD COLUMN IF NOT EXISTS last_used_at timestamptz;  -- written by each gateway, at most once a minute
-CREATE TABLE IF NOT EXISTS control.audit_log (
-    id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    at     timestamptz NOT NULL DEFAULT now(),
-    actor  text NOT NULL,
-    action text NOT NULL,
-    target text,
-    detail jsonb
-);
-CREATE TABLE IF NOT EXISTS control.invites (
-    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    token_hash bytea NOT NULL UNIQUE,  -- sha256 of the link's token; the link is shown once and never stored
-    username   text NOT NULL CHECK (username ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
-    roles      text[] NOT NULL DEFAULT '{}',
-    created_by text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    expires_at timestamptz NOT NULL,
-    used_at    timestamptz,
-    revoked_at timestamptz
-);
--- Written by the gateways in batches: every statement they run or refuse. Pruned by the scheduler loop.
-CREATE TABLE IF NOT EXISTS control.statement_log (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    at          timestamptz NOT NULL,       -- when the gateway started on it
-    user_id     bigint,                     -- NULL for the break-glass token; no foreign keys, so rows outlive
-    username    text NOT NULL,              -- users and tokens
-    token_id    bigint,
-    sql         text NOT NULL,              -- its first 4,000 characters, bound parameters rendered in
-    rows        bigint,                     -- returned or changed; NULL if it didn't run
-    duration_ms double precision NOT NULL,
-    refused     boolean NOT NULL,           -- by the gateway: no grant, the Quack lockdown, or no free query slot
-    error       text                        -- why it was refused or failed
-);
-CREATE INDEX IF NOT EXISTS statement_log_at ON control.statement_log (at);
-CREATE INDEX IF NOT EXISTS statement_log_user_at ON control.statement_log (user_id, at);
-ALTER TABLE control.statement_log ADD COLUMN IF NOT EXISTS quack text;  -- the worker it ran on; NULL if none
--- Each gateway rewrites its own row every two seconds. stats has finished and failed (statements since it
--- started) and servers: each Quack server it attaches, with uri, up (in rotation), slots, running and figures.
--- queries has the statements it runs now, each with id, user_id (0: the break-glass token), username, sql,
--- quack (the server running it; empty while it waits for a slot), started_at, state and rows.
-CREATE TABLE IF NOT EXISTS control.gateways (
-    gateway    text PRIMARY KEY,  -- its host name
-    started_at timestamptz NOT NULL,
-    seen_at    timestamptz NOT NULL,
-    stats      jsonb NOT NULL,
-    queries    jsonb NOT NULL
-);
--- Kills asked for on the Workers page. The gateway running the statement takes its rows and cancels it.
-CREATE TABLE IF NOT EXISTS control.query_kills (
-    gateway      text NOT NULL,
-    query_id     text NOT NULL,
-    requested_by text NOT NULL,
-    at           timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (gateway, query_id)
-);
--- Touched every few seconds while a worker waits for a run, so the panel can tell it is alive.
-ALTER TABLE control.workers ADD COLUMN IF NOT EXISTS seen_at timestamptz;
-CREATE TABLE IF NOT EXISTS control.schedules (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    project_id  bigint NOT NULL REFERENCES control.projects (id),
-    cron        text NOT NULL,
-    next_run_at timestamptz NOT NULL,
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
--- External systems mounted as DuckDB catalogs named after them. The secret is a Fernet token (CONNECTOR_KEY)
--- of a JSON object; the control plane and the Quack servers (which mount them) read it, never the gateway.
-CREATE TABLE IF NOT EXISTS control.connectors (
-    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name       text NOT NULL UNIQUE CHECK (name ~ '^[a-z_][a-z0-9_]{0,62}$'
-                                           AND name NOT IN ('lake', 'system', 'temp', 'memory', 'main')),
-    type       text NOT NULL,
-    role       text NOT NULL CHECK (role IN ('source', 'destination')),
-    options    jsonb NOT NULL DEFAULT '{}',
-    secret     bytea,
-    enabled    boolean NOT NULL DEFAULT true,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
--- The tables picked to mount, as [[schema, table], ...]; NULL mounts every table its login can read. The gateway
--- allows reads of only these. checked_at and check_error: when the panel last browsed it, and what went wrong.
-ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS tables jsonb;
-ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS checked_at timestamptz;
-ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS check_error text;
--- Lets a role's users read a source connector's catalog (its picked tables) through the gateway.
-CREATE TABLE IF NOT EXISTS control.connector_grants (
-    role      text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
-    connector text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
-    PRIMARY KEY (role, connector)
-);
-CREATE TABLE IF NOT EXISTS control.saved_queries (  -- the Queries page's saved statements, each user's own
-    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id    bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,
-    name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
-    sql        text NOT NULL,
-    saved_at   timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (user_id, name)
-);
-"""
-# Before custom roles, user_roles checked role names against a fixed list; it now refers to control.roles.
-# dbt.manage became projects.manage when dbt became one kind of project.
-MIGRATE = """
-UPDATE control.roles SET permissions = array_replace(permissions, 'dbt.manage', 'projects.manage')
-WHERE 'dbt.manage' = ANY (permissions);
-ALTER TABLE control.user_roles DROP CONSTRAINT IF EXISTS user_roles_role_check;
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'user_roles_role_fkey') THEN
-        ALTER TABLE control.user_roles ADD CONSTRAINT user_roles_role_fkey
-            FOREIGN KEY (role) REFERENCES control.roles (name) ON DELETE CASCADE;
-    END IF;
-END $$;
-"""
-
-# What the gateway's own login may do: read tokens, users (not their password hashes), roles and grants,
-# record when tokens were last used, write the statement log, report its own status and take the kills
-# left for it. Nothing else, not even the lake's catalog.
-GATEWAY_GRANTS = """
-GRANT USAGE ON SCHEMA control TO {role};
-GRANT SELECT (id, user_id, token_hash, expires_at, last_used_at) ON control.api_tokens TO {role};
-GRANT SELECT (id, username, disabled, kind) ON control.users TO {role};  -- not password hashes
-GRANT SELECT (user_id, role) ON control.user_roles TO {role};
-GRANT SELECT (name, permissions) ON control.roles TO {role};
-GRANT SELECT (role, schema_name, table_name, privilege) ON control.data_grants TO {role};
-GRANT SELECT (role, connector) ON control.connector_grants TO {role};
-GRANT SELECT (name, role, enabled, tables) ON control.connectors TO {role};  -- not their options or secrets
-GRANT UPDATE (last_used_at) ON control.api_tokens TO {role};
-GRANT INSERT ON control.statement_log TO {role};
-GRANT INSERT, UPDATE ON control.gateways TO {role};
-GRANT SELECT (gateway) ON control.gateways TO {role};  -- to find its own row
-GRANT DELETE ON control.query_kills TO {role};
-GRANT SELECT (gateway, query_id, requested_by) ON control.query_kills TO {role};
-"""
-
-
-def connect():
-    return psycopg.connect(DSN, autocommit=True, row_factory=dict_row)
-
-
-def lock(conn, name):
-    """Take a transaction-scoped advisory lock shared with every control plane and worker."""
-    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [name])
-
-
-def audit(conn, actor, action, target, **detail):
-    conn.execute("INSERT INTO control.audit_log (actor, action, target, detail) VALUES (%s, %s, %s, %s)",
-                 [actor, action, target, Jsonb(detail) if detail else None])
 
 
 def setup():
@@ -355,24 +83,6 @@ def setup():
         print(f"First platform admin: {name}, one-time password: {password} (change it at first sign-in)", flush=True)
 
 
-def gateway_role(conn):
-    """Create or update the gateway's own database login: it reads tokens, users, roles and grants, records when
-    tokens were last used, and writes the statement log, and nothing else. Skipped without GATEWAY_PG_USER."""
-    user, password = env.get("GATEWAY_PG_USER"), env.get("GATEWAY_PG_PASSWORD")
-    if not user:
-        return
-    if not password:
-        raise SystemExit("GATEWAY_PG_PASSWORD must be set with GATEWAY_PG_USER")
-    role = pgsql.Identifier(user)
-    exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [user]).fetchone()
-    can = conn.execute("SELECT rolsuper OR rolcreaterole AS ok FROM pg_roles WHERE rolname = current_user").fetchone()["ok"]
-    if can:
-        verb = "ALTER" if exists else "CREATE"
-        conn.execute(pgsql.SQL(verb + " ROLE {} LOGIN NOINHERIT PASSWORD {}").format(role, pgsql.Literal(password)))
-    elif not exists:
-        raise SystemExit(f"Create the PostgreSQL role {user} (LOGIN, with GATEWAY_PG_PASSWORD) or give "
-                         f"{env.get('PG_USER') or 'this login'} CREATEROLE; or leave GATEWAY_PG_USER empty")
-    conn.execute(pgsql.SQL(GATEWAY_GRANTS).format(role=role))
 
 
 def add_service_account(conn, actor, pid, project):
@@ -470,12 +180,16 @@ async def lifespan(_):
 
 
 app = FastAPI(title="Limnos control plane", lifespan=lifespan, docs_url=None, redoc_url=None)
+if OIDC_ISSUER:
+    # Holds the sign-in's state and nonce between the redirect and the callback, in a signed cookie. The key
+    # comes from the client secret, so every control plane replica accepts it.
+    app.add_middleware(SessionMiddleware, session_cookie="limnos_sso", max_age=600, same_site="lax",
+                       secret_key=hmac.new(env["OIDC_CLIENT_SECRET"].encode(), b"limnos sso state",
+                                           hashlib.sha256).hexdigest())
 
 
 # ---------- requests, responses and permissions ----------
 
-def wants_json(request):
-    return "application/json" in request.headers.get("accept", "")
 
 
 @app.exception_handler(HTTPException)
@@ -489,109 +203,14 @@ def http_error(request: Request, exc: HTTPException):
     return templates.TemplateResponse(request, "error.html", {"error": exc.detail}, exc.status_code)
 
 
-def page(request, template, user, **data):
-    if wants_json(request):
-        return JSONResponse(jsonable_encoder(data))
-    return templates.TemplateResponse(request, template, {"me": user, "ROLES": ROLES, "PERMISSIONS": PERMISSIONS, **data})
 
 
-def done(request, url, **data):
-    """Answer a successful change: JSON for API clients, a redirect for the browser."""
-    return JSONResponse(jsonable_encoder(data)) if wants_json(request) else RedirectResponse(url, 303)
 
 
-def db():
-    with connect() as conn:
-        yield conn
 
 
-DB = Annotated[psycopg.Connection, Depends(db)]
 
 
-# Users with their roles and the permissions those roles carry. Append joins, WHERE and GROUP BY u.id.
-USERS = ("SELECT u.id, u.username, u.kind, u.disabled, u.must_change_password, u.created_at, "
-         "       (SELECT name FROM control.projects WHERE service_user_id = u.id) AS project, "
-         "       (SELECT id FROM control.projects WHERE service_user_id = u.id) AS project_id, "
-         "       coalesce(array_agg(DISTINCT ur.role) FILTER (WHERE ur.role IS NOT NULL), '{}') AS roles, "
-         "       coalesce(array_agg(DISTINCT p.perm) FILTER (WHERE p.perm IS NOT NULL), '{}') AS permissions "
-         "FROM control.users u LEFT JOIN control.user_roles ur ON ur.user_id = u.id "
-         "LEFT JOIN control.roles r ON r.name = ur.role LEFT JOIN LATERAL unnest(r.permissions) p(perm) ON true ")
-
-
-def session_user(request, conn):
-    token = request.cookies.get(COOKIE)
-    if not token:
-        return None
-    user = conn.execute(
-        USERS + "JOIN control.sessions s ON s.user_id = u.id "
-        "WHERE s.token_hash = %s AND s.expires_at > now() AND NOT u.disabled AND u.kind = 'person' GROUP BY u.id",
-        [hashlib.sha256(token.encode()).digest()]).fetchone()
-    if user:
-        user["perms"] = perms_of(user["permissions"])
-    return user
-
-
-def token_user(request, conn):
-    """The user of a personal or project service-account token sent as `Authorization: Bearer`, so CI can
-    queue runs and wait for them. The database is read on every request, so revoking a token takes effect
-    at once. Last use is recorded at most once a minute, as the gateway does."""
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        return None
-    digest = sha(token.strip())
-    user = conn.execute(
-        USERS + "JOIN control.api_tokens t ON t.user_id = u.id "
-        "WHERE t.token_hash = %s AND (t.expires_at IS NULL OR t.expires_at > now()) AND NOT u.disabled GROUP BY u.id",
-        [digest]).fetchone()
-    if user:
-        user["perms"] = perms_of(user["permissions"])
-        conn.execute("UPDATE control.api_tokens SET last_used_at = now() WHERE token_hash = %s "
-                     "AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')", [digest])
-    return user
-
-
-def need(*perms, token=False):
-    """A dependency that returns the signed-in user, or refuses unless they hold one of perms. With token=True
-    a token works too (see token_user); routes take one only if they say so, so a leaked SQL token can't
-    manage users or projects."""
-    def check(request: Request, conn: DB):
-        user = session_user(request, conn) or (token_user(request, conn) if token else None)
-        if user is None:
-            raise HTTPException(401, "Sign in first")
-        if perms == ("signed_in",):
-            return user
-        if user["must_change_password"]:
-            raise HTTPException(403, MUST_CHANGE)
-        if not user["perms"] & set(perms):
-            raise HTTPException(403, f"You need the permission to {PERMISSIONS[perms[0]].lower()}")
-        return user
-    return Depends(check)
-
-
-def own_project(user, pid):
-    """A project service account's token reaches only its own project."""
-    if user["kind"] == "service" and user["project_id"] != pid:
-        raise HTTPException(403, "This token belongs to another project's service account")
-
-
-def bad(message):
-    raise HTTPException(400, message)
-
-
-def check_password(password):
-    if len(password) < 12:
-        bad("Passwords need at least 12 characters")
-
-
-def clean_username(username):
-    username = username.strip().lower()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", username):
-        bad("Usernames use lowercase letters, digits, dots, dashes and underscores")
-    return username
-
-
-def sha(token):
-    return hashlib.sha256(token.encode()).digest()
 
 
 def safe_url(url):
@@ -627,15 +246,6 @@ def login(request: Request, conn: DB, username: Annotated[str, Form()], password
     return start_session(request, conn, user["id"], user["must_change_password"])
 
 
-def start_session(request, conn, uid, must_change):
-    token = secrets.token_urlsafe(32)
-    conn.execute("DELETE FROM control.sessions WHERE expires_at < now()")
-    conn.execute(f"INSERT INTO control.sessions VALUES (%s, %s, now() + interval '{SESSION_HOURS} hours')",
-                 [hashlib.sha256(token.encode()).digest(), uid])
-    resp = done(request, "/password" if must_change else "/", must_change_password=must_change)
-    resp.set_cookie(COOKIE, token, max_age=SESSION_HOURS * 3600, httponly=True, samesite="lax",
-                    secure=request.url.scheme == "https")
-    return resp
 
 
 @app.post("/logout")
@@ -647,39 +257,6 @@ def logout(request: Request, conn: DB):
     return resp
 
 
-# ---------- single sign-on (OpenID Connect) ----------
-# Off unless OIDC_ISSUER is set. People who sign in through it get an account of their own, keyed by the
-# provider's subject, whose roles come from their groups claim at every sign-in (OIDC_ROLE_MAP). Local
-# sign-in keeps working alongside it; SSO accounts have no password, so they can't use it.
-
-OIDC_ISSUER = (env.get("OIDC_ISSUER") or "").rstrip("/")
-OIDC_LABEL = env.get("OIDC_LABEL") or "single sign-on"
-OIDC_GROUPS_CLAIM = env.get("OIDC_GROUPS_CLAIM") or "groups"
-
-
-def parse_role_map(text):
-    """OIDC_ROLE_MAP: comma-separated group=role pairs, such as `data-team=data_engineer,ops=platform_admin`."""
-    mapping = {}
-    for pair in filter(None, (p.strip() for p in (text or "").split(","))):
-        group, sep, role = pair.partition("=")
-        if not sep or not group.strip() or not role.strip():
-            raise SystemExit(f"OIDC_ROLE_MAP: {pair!r} is not group=role")
-        mapping.setdefault(group.strip(), set()).add(role.strip())
-    return mapping
-
-
-OIDC_ROLE_MAP = parse_role_map(env.get("OIDC_ROLE_MAP"))
-oauth = OAuth()
-if OIDC_ISSUER:
-    oauth.register("sso", server_metadata_url=f"{OIDC_ISSUER}/.well-known/openid-configuration",
-                   client_id=env["OIDC_CLIENT_ID"], client_secret=env["OIDC_CLIENT_SECRET"],
-                   client_kwargs={"scope": env.get("OIDC_SCOPES") or "openid profile email"})
-    # Holds the sign-in's state and nonce between the redirect and the callback, in a signed cookie. The key
-    # comes from the client secret, so every control plane replica accepts it.
-    app.add_middleware(SessionMiddleware, session_cookie="limnos_sso", max_age=600, same_site="lax",
-                       secret_key=hmac.new(env["OIDC_CLIENT_SECRET"].encode(), b"limnos sso state",
-                                           hashlib.sha256).hexdigest())
-templates.env.globals["sso_label"] = OIDC_LABEL if OIDC_ISSUER else None
 
 
 @app.get("/login/sso")
@@ -707,48 +284,6 @@ async def sso_callback(request: Request):
     return await run_in_threadpool(sso_sign_in, request, claims)
 
 
-def sso_roles(conn, claims):
-    """The roles claims' groups map to, among roles that exist."""
-    groups = claims.get(OIDC_GROUPS_CLAIM) or []
-    groups = [groups] if isinstance(groups, str) else groups
-    wanted = set().union(*(OIDC_ROLE_MAP.get(str(g), set()) for g in groups))
-    return sorted(r["name"] for r in conn.execute("SELECT name FROM control.roles WHERE name = ANY(%s)",
-                                                  [sorted(wanted)]).fetchall())
-
-
-def sso_sign_in(request, claims):
-    if not claims.get("sub"):
-        raise HTTPException(400, "Single sign-on failed: the provider sent no ID token subject")
-    subject = f"{OIDC_ISSUER} {claims['sub']}"
-    with connect() as conn, conn.transaction():
-        lock(conn, "limnos.users")
-        roles = sso_roles(conn, claims)
-        user = conn.execute("SELECT u.id, u.username, u.disabled, coalesce(array_agg(r.role) FILTER "
-                            "(WHERE r.role IS NOT NULL), '{}') AS roles FROM control.users u "
-                            "LEFT JOIN control.user_roles r ON r.user_id = u.id WHERE u.oidc_subject = %s GROUP BY u.id",
-                            [subject]).fetchone()
-        if not roles:
-            raise HTTPException(403, "Your groups at the identity provider give you no role here")
-        if user is None:
-            raw = claims.get("preferred_username") or (claims.get("email") or "").split("@")[0] or claims["sub"]
-            username = re.sub(r"[^a-z0-9._-]", "-", str(raw).lower()).strip("-._")[:63] or "sso-user"
-            if conn.execute("SELECT 1 FROM control.users WHERE username = %s", [username]).fetchone():
-                raise HTTPException(409, f"The username {username} is taken by another account here")
-            uid = conn.execute("INSERT INTO control.users (username, password_hash, must_change_password, oidc_subject) "
-                               "VALUES (%s, '!', false, %s) RETURNING id", [username, subject]).fetchone()["id"]
-            user = {"id": uid, "username": username, "disabled": False, "roles": []}
-            audit(conn, "sso", "user.create", username, roles=roles, subject=claims["sub"])
-        if user["disabled"]:
-            raise HTTPException(403, "Your account here is disabled")
-        if set(user["roles"]) != set(roles):
-            if "platform_admin" in user["roles"] and "platform_admin" not in roles:
-                keep_one_admin(conn, user["id"])
-            conn.execute("DELETE FROM control.user_roles WHERE user_id = %s", [user["id"]])
-            for r in roles:
-                conn.execute("INSERT INTO control.user_roles VALUES (%s, %s)", [user["id"], r])
-            audit(conn, "sso", "user.roles", user["username"], roles=roles, was=sorted(user["roles"]))
-        audit(conn, user["username"], "user.sso_sign_in", user["username"])
-        return start_session(request, conn, user["id"], must_change=False)
 
 
 @app.get("/password")
@@ -844,12 +379,6 @@ def target_user(conn, uid):
     return target
 
 
-def keep_one_admin(conn, uid):
-    """Refuse a change that would leave no enabled platform admin besides user uid."""
-    others = conn.execute("SELECT count(*) AS n FROM control.users u JOIN control.user_roles r ON r.user_id = u.id "
-                          "WHERE r.role = 'platform_admin' AND NOT u.disabled AND u.id <> %s", [uid]).fetchone()["n"]
-    if not others:
-        raise HTTPException(409, "This is the last platform admin: add another one first")
 
 
 def admin_guard(user, target, roles_after=None):

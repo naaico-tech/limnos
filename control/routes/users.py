@@ -7,7 +7,9 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
-from auth import USERS, all_roles, check_password, clean_username, hasher, keep_one_admin, need, sha
+from auth import (
+    USERS, all_roles, check_password, clean_username, hasher, issue_token, keep_one_admin, need, sha,
+)
 from db import DB, audit, lock
 from web import bad, done, page, wants_json
 
@@ -248,9 +250,6 @@ def tokens_page(request, conn, user, new_token=None):
     return page(request, "tokens.html", user, tokens=rows, new_token=new_token)
 
 
-TOKEN_MAX_MINUTES = 366 * 24 * 60
-
-
 @router.post("/tokens")
 def create_token(request: Request, conn: DB, name: Annotated[str, Form()],
                  expires_minutes: Annotated[int | None, Form()] = None, user=need("sql.run")):
@@ -259,22 +258,6 @@ def create_token(request: Request, conn: DB, name: Annotated[str, Form()],
     if wants_json(request):
         return JSONResponse(jsonable_encoder(new))
     return tokens_page(request, conn, user, new_token=new)
-
-
-def issue_token(conn, actor, uid, username, name, expires_minutes):
-    name = name.strip()
-    if not name or len(name) > 100:
-        bad("Give the token a name of up to 100 characters")
-    if expires_minutes is not None and not 1 <= expires_minutes <= TOKEN_MAX_MINUTES:
-        bad("A token expires after 1 minute to 366 days, or never")
-    token = "dh_" + secrets.token_urlsafe(32)
-    with conn.transaction():
-        row = conn.execute("INSERT INTO control.api_tokens (user_id, name, token_hash, hint, expires_at) "
-                           "VALUES (%s, %s, %s, %s, now() + make_interval(mins => %s)) RETURNING id, expires_at",
-                           [uid, name, sha(token), token[:7], expires_minutes]).fetchone()
-        audit(conn, actor, "token.create", username, token=row["id"], name=name,
-              **({"minutes": expires_minutes} if expires_minutes else {}))
-    return {"id": row["id"], "name": name, "token": token, "expires_at": row["expires_at"]}  # shown once, never stored
 
 
 @router.post("/tokens/{tid}/revoke")

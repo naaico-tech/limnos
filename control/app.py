@@ -43,12 +43,13 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import cron
 from auth import (
-    COOKIE, DUMMY_HASH, MUST_CHANGE, OIDC_GROUPS_CLAIM, OIDC_ISSUER, OIDC_ROLE_MAP, PERMISSIONS, ROLES, hasher, need,
-    oauth, own_project, perms_of, sha, sso_sign_in, start_session,
+    COOKIE, DUMMY_HASH, MUST_CHANGE, OIDC_GROUPS_CLAIM, OIDC_ISSUER, OIDC_ROLE_MAP, ROLES, hasher, need,
+    oauth, own_project, sha, sso_sign_in, start_session,
 )
 from db import DB, MIGRATE, SCHEMA, audit, connect, gateway_role, lock
-from routes import users
-from routes.users import all_roles, issue_token
+from lake import lake_query, lake_tables, lit, s3
+from routes import roles, users
+from routes.users import issue_token
 from web import bad, done, page, templates, wants_json
 
 env = os.environ
@@ -182,6 +183,7 @@ if OIDC_ISSUER:
                        secret_key=hmac.new(env["OIDC_CLIENT_SECRET"].encode(), b"limnos sso state",
                                            hashlib.sha256).hexdigest())
 app.include_router(users.router)
+app.include_router(roles.router)
 
 
 # ---------- requests, responses and permissions ----------
@@ -266,25 +268,6 @@ async def sso_callback(request: Request):
 
 
 # ---------- overview ----------
-
-def lake_query(sql):
-    """Run a statement through the gateway, like any SQL client, and return its rows as dicts."""
-    with flightsql.connect(env["GATEWAY_URI"], autocommit=True, db_kwargs={
-            "adbc.flight.sql.authorization_header": f"Bearer {env['GATEWAY_TOKEN']}"}) as c, c.cursor() as cur:
-        cur.execute(sql)
-        return cur.fetch_arrow_table().to_pylist()
-
-
-@functools.cache
-def s3():
-    """The object store holding the lake bucket. Plain HTTP, like the worker's and the Quack servers' S3 secret."""
-    return pafs.S3FileSystem(access_key=env["S3_ACCESS_KEY"], secret_key=env["S3_SECRET_KEY"],
-                             endpoint_override=env["S3_ENDPOINT"], scheme="http", region="us-east-1")
-
-
-def lit(value):
-    """Quote a value as a SQL string literal (the gateway has no bound parameters yet)."""
-    return "'" + value.replace("'", "''") + "'"
 
 
 @app.get("/")
@@ -390,11 +373,6 @@ def new_project(request: Request, user=need("projects.manage")):
 def new_schedule(request: Request, conn: DB, user=need("projects.manage")):
     return page(request, "schedule_new.html", user,
                 projects=conn.execute("SELECT id, name FROM control.projects ORDER BY name").fetchall())
-
-
-@app.get("/roles/new")
-def new_role(request: Request, user=need("users.manage")):
-    return page(request, "role_new.html", user)
 
 
 PROJECTS = ("SELECT p.id, p.name, p.kind, p.git_url, p.git_ref, p.target_schema, p.created_at, p.service_user_id, "
@@ -1080,12 +1058,6 @@ def retry(request: Request, conn: DB, rid: int, user=need("runs.trigger")):
 
 # ---------- the lake, read through the gateway ----------
 
-def lake_tables():
-    return lake_query("SELECT schema_name, table_name, 'table' AS kind, estimated_size FROM duckdb_tables() "
-                      "WHERE database_name = 'lake' UNION ALL "
-                      "SELECT schema_name, view_name, 'view', NULL FROM duckdb_views() "
-                      "WHERE database_name = 'lake' AND NOT internal ORDER BY 1, 2")
-
 
 @app.get("/lake")
 def lake():
@@ -1618,167 +1590,3 @@ def create_project_token(request: Request, conn: DB, pid: int, name: Annotated[s
         return JSONResponse(jsonable_encoder({**new, "username": p["username"]}))
     return project_page(request, conn, user, pid, "tokens", new_token=new)
 
-
-# ---------- custom roles and data grants ----------
-
-NAME = r"[A-Za-z_][A-Za-z0-9_]{0,62}"  # lake schema and table names that grants can name
-
-
-def role_or_404(conn, name, custom=False):
-    role = conn.execute("SELECT name, label, permissions, builtin FROM control.roles WHERE name = %s", [name]).fetchone()
-    if not role:
-        raise HTTPException(404, "No such role")
-    if custom and role["builtin"]:
-        raise HTTPException(409, "Built-in roles can't be changed, only given data grants")
-    return role
-
-
-def clean_permissions(perms):
-    perms = perms_of(perms)  # the old names are accepted, and stored as the new ones
-    unknown = set(perms) - set(PERMISSIONS)
-    if unknown:
-        bad(f"Unknown permission: {', '.join(sorted(unknown))}")
-    if "platform.admin" in perms:  # keeps the last-platform-admin protection about one role
-        raise HTTPException(403, "Only the built-in Platform admin role can manage platform admins")
-    return sorted(set(perms))
-
-
-@app.get("/roles")
-def roles(request: Request, conn: DB, user=need("users.manage")):
-    grants = conn.execute("SELECT id, role, schema_name, table_name, privilege FROM control.data_grants "
-                          "ORDER BY role, schema_name, table_name NULLS FIRST, privilege").fetchall()
-    sources = conn.execute("SELECT g.role, g.connector FROM control.connector_grants g ORDER BY 1, 2").fetchall()
-    rows = all_roles(conn)
-    for r in rows:
-        r["grants"] = [g for g in grants if g["role"] == r["name"]]
-        r["sources"] = [g["connector"] for g in sources if g["role"] == r["name"]]
-    connectors = [c["name"] for c in conn.execute(
-        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
-    return page(request, "roles.html", user, roles=rows, connectors=connectors)
-
-
-@app.get("/roles/{name}")
-def role(request: Request, conn: DB, name: str, user=need("users.manage")):
-    r = role_or_404(conn, name)
-    grants = conn.execute("SELECT id, schema_name, table_name, privilege FROM control.data_grants WHERE role = %s "
-                          "ORDER BY schema_name, table_name NULLS FIRST, privilege", [name]).fetchall()
-    sources = [g["connector"] for g in conn.execute(
-        "SELECT connector FROM control.connector_grants WHERE role = %s ORDER BY 1", [name]).fetchall()]
-    members = conn.execute("SELECT u.id, u.username, u.kind, u.disabled FROM control.user_roles ur "
-                           "JOIN control.users u ON u.id = ur.user_id WHERE ur.role = %s ORDER BY u.username", [name]).fetchall()
-    connectors = [c["name"] for c in conn.execute(
-        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
-    reach, reach_error = role_reach(grants), None
-    try:
-        tables = lake_tables()
-    except Exception as e:
-        tables, reach_error = [], str(e).splitlines()[0]
-    can = [{**t, "privilege": reach(t["schema_name"], t["table_name"])} for t in tables]
-    return page(request, "role.html", user, role=r, grants=grants, sources=sources, members=members,
-                connectors=connectors, reads=[t for t in can if t["privilege"]], reads_error=reach_error,
-                unmatched=[g for g in grants if not any(t["privilege"] and grant_covers(g, t) for t in can)])
-
-
-def grant_covers(g, t):
-    """Whether a data grant reaches a lake table; the coordinator compares names in lower case."""
-    return (g["schema_name"].lower() == t["schema_name"].lower()
-            and (g["table_name"] is None or g["table_name"].lower() == t["table_name"].lower()))
-
-
-def role_reach(grants):
-    """For a lake table, what the role's grants allow on it: 'write' (read and write), 'read', or None."""
-    def reach(schema, table):
-        found = {g["privilege"] for g in grants if grant_covers(g, {"schema_name": schema, "table_name": table})}
-        return "write" if "write" in found else "read" if found else None
-    return reach
-
-
-@app.post("/roles")
-def create_role(request: Request, conn: DB, name: Annotated[str, Form()], label: Annotated[str, Form()],
-                permissions: Annotated[list[str], Form()] = [], user=need("users.manage")):
-    name, label, permissions = name.strip().lower(), label.strip(), clean_permissions(permissions)
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name):
-        bad("Role names use lowercase letters, digits and underscores, starting with a letter")
-    if not label:
-        bad("Give the role a label")
-    with conn.transaction():
-        if conn.execute("SELECT 1 FROM control.roles WHERE name = %s", [name]).fetchone():
-            raise HTTPException(409, "A role with that name exists")
-        conn.execute("INSERT INTO control.roles (name, label, permissions) VALUES (%s, %s, %s)", [name, label, permissions])
-        audit(conn, user["username"], "role.create", name, label=label, permissions=permissions)
-    return done(request, f"/roles/{name}", name=name)
-
-
-@app.post("/roles/{name}/permissions")
-def set_role_permissions(request: Request, conn: DB, name: str, permissions: Annotated[list[str], Form()] = [],
-                         user=need("users.manage")):
-    permissions = clean_permissions(permissions)
-    with conn.transaction():
-        role = role_or_404(conn, name, custom=True)
-        conn.execute("UPDATE control.roles SET permissions = %s WHERE name = %s", [permissions, name])
-        audit(conn, user["username"], "role.permissions", name, before=role["permissions"], after=permissions)
-    return done(request, f"/roles/{name}", ok=True)
-
-
-@app.post("/roles/{name}/delete")
-def delete_role(request: Request, conn: DB, name: str, user=need("users.manage")):
-    with conn.transaction():
-        role_or_404(conn, name, custom=True)
-        conn.execute("DELETE FROM control.roles WHERE name = %s", [name])  # its grants and memberships go with it
-        audit(conn, user["username"], "role.delete", name)
-    return done(request, "/roles", ok=True)
-
-
-@app.post("/roles/{name}/grants")
-def add_grant(request: Request, conn: DB, name: str, schema: Annotated[str, Form()],
-              privilege: Annotated[str, Form()], table: Annotated[str, Form()] = "", user=need("users.manage")):
-    schema, table = schema.strip(), table.strip() or None
-    if not re.fullmatch(NAME, schema) or (table and not re.fullmatch(NAME, table)):
-        bad("Schema and table names use letters, digits and underscores")
-    if privilege not in ("read", "write"):
-        bad("The privilege is read or write")
-    with conn.transaction():
-        role_or_404(conn, name)
-        row = conn.execute("INSERT INTO control.data_grants (role, schema_name, table_name, privilege) "
-                           "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id",
-                           [name, schema, table, privilege]).fetchone()
-        if not row:
-            raise HTTPException(409, "The role already has that grant")
-        audit(conn, user["username"], "grant.add", name, schema=schema, table=table, privilege=privilege)
-    return done(request, f"/roles/{name}", id=row["id"])
-
-
-@app.post("/roles/{name}/connector-grants")
-def add_connector_grant(request: Request, conn: DB, name: str, connector: Annotated[str, Form()],
-                        user=need("users.manage")):
-    with conn.transaction():
-        role_or_404(conn, name)
-        if not conn.execute("SELECT 1 FROM control.connectors WHERE name = %s AND role = 'source'", [connector]).fetchone():
-            bad("Choose a source connector")
-        if not conn.execute("INSERT INTO control.connector_grants (role, connector) VALUES (%s, %s) "
-                            "ON CONFLICT DO NOTHING RETURNING role", [name, connector]).fetchone():
-            raise HTTPException(409, "The role already reads that connector")
-        audit(conn, user["username"], "grant.add", name, connector=connector, privilege="read")
-    return done(request, f"/roles/{name}", ok=True)
-
-
-@app.post("/roles/{name}/connector-grants/{connector}/delete")
-def delete_connector_grant(request: Request, conn: DB, name: str, connector: str, user=need("users.manage")):
-    with conn.transaction():
-        if not conn.execute("DELETE FROM control.connector_grants WHERE role = %s AND connector = %s RETURNING role",
-                            [name, connector]).fetchone():
-            raise HTTPException(404, "No such grant")
-        audit(conn, user["username"], "grant.remove", name, connector=connector, privilege="read")
-    return done(request, f"/roles/{name}", ok=True)
-
-
-@app.post("/grants/{gid}/delete")
-def delete_grant(request: Request, conn: DB, gid: int, user=need("users.manage")):
-    with conn.transaction():
-        g = conn.execute("DELETE FROM control.data_grants WHERE id = %s RETURNING role, schema_name, table_name, privilege",
-                         [gid]).fetchone()
-        if not g:
-            raise HTTPException(404, "No such grant")
-        audit(conn, user["username"], "grant.remove", g["role"], schema=g["schema_name"], table=g["table_name"],
-              privilege=g["privilege"])
-    return done(request, f"/roles/{g['role']}", ok=True)

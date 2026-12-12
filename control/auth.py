@@ -51,6 +51,10 @@ templates.env.globals.update(ROLES=ROLES, PERMISSIONS=PERMISSIONS)
 
 
 # Users with their roles and the permissions those roles carry. Append joins, WHERE and GROUP BY u.id.
+def all_roles(conn):
+    return conn.execute("SELECT name, label, permissions, builtin FROM control.roles ORDER BY NOT builtin, name").fetchall()
+
+
 USERS = ("SELECT u.id, u.username, u.kind, u.disabled, u.must_change_password, u.created_at, "
          "       (SELECT name FROM control.projects WHERE service_user_id = u.id) AS project, "
          "       (SELECT id FROM control.projects WHERE service_user_id = u.id) AS project_id, "

@@ -51,7 +51,9 @@ The gateway keeps one file per concern; the control plane is moving to the same 
 | `db.py` | The control tables (`SCHEMA`), the database connection and the `DB` request dependency, advisory locks, the audit log, the gateway's own login |
 | `web.py` | Answering a request: `page()` for HTML or JSON, `done()` after a change, `bad()` for a 400 |
 | `auth.py` | Who is asking: sessions, tokens, `need()`, permissions and built-in roles, passwords, single sign-on |
+| `lake.py` | Reading the lake: SQL through the gateway (`lake_query`), the object store (`s3()`), quoting a SQL literal |
 | `routes/users.py` | Users, invites, your own password, personal tokens. Each file in `routes/` has one `router`, which `app.py` includes; it may import from the files above, never from `app.py` |
+| `routes/roles.py` | Roles, their permissions, and data and connector grants |
 | `app.py` | Start-up and background jobs, and the routes that haven't moved to their own file yet |
 
 ## Development setup

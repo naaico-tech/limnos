@@ -7,7 +7,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
-from auth import USERS, check_password, clean_username, hasher, keep_one_admin, need, sha
+from auth import USERS, all_roles, check_password, clean_username, hasher, keep_one_admin, need, sha
 from db import DB, audit, lock
 from web import bad, done, page, wants_json
 
@@ -55,10 +55,6 @@ def admin_guard(user, target, roles_after=None):
     involves_admin = "platform_admin" in target["roles"] or "platform_admin" in (roles_after or [])
     if involves_admin and "platform.admin" not in user["perms"]:
         raise HTTPException(403, "Only a platform admin can change platform admins")
-
-
-def all_roles(conn):
-    return conn.execute("SELECT name, label, permissions, builtin FROM control.roles ORDER BY NOT builtin, name").fetchall()
 
 
 def clean_roles(conn, roles):

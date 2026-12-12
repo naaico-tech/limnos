@@ -55,6 +55,7 @@ The gateway keeps one file per concern; the control plane is moving to the same 
 | `routes/users.py` | Users, invites, your own password, personal tokens. Each file in `routes/` has one `router`, which `app.py` includes; it may import from the files above, never from `app.py` |
 | `routes/roles.py` | Roles, their permissions, and data and connector grants |
 | `routes/projects.py` | dbt projects, their webhooks, schedules and project tokens, and runs with their logs, artifacts and lineage |
+| `routes/connectors.py` | Connectors: their types and option patterns, sealed secrets, checking them, and picking a source's tables |
 | `app.py` | Start-up and background jobs, and the routes that haven't moved to their own file yet |
 
 ## Development setup

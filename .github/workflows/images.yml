@@ -1,12 +1,14 @@
 # Builds the quack, gateway, worker and control images for linux/amd64 and linux/arm64, each on a
-# native runner, and publishes them to ghcr.io/naaico-tech/limnos-<name>: tagged with the
-# commit SHA for every push to master, and with the version (v1.2.3 -> 1.2.3) for every v* tag.
+# native runner, and publishes them to ghcr.io/naaico-tech/limnos-<name> when a GitHub release is
+# published, and at no other time. The release's tag names the version: release v1.2.3 publishes the
+# tags 1.2.3, 1.2, 1 (from 1.0.0 on) and latest. A pre-release such as v1.3.0-rc.1 publishes only
+# 1.3.0-rc.1, and leaves latest alone. Pull requests and pushes to master build images in the CI
+# workflow's Compose job, without publishing them.
 name: Images
 
 on:
-  push:
-    branches: [master]
-    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions: {}
 
@@ -16,10 +18,32 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io/naaico-tech
+  # The image tags for this release, for docker/metadata-action. latest moves only on a full release.
+  IMAGE_TAGS: |
+    type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
+    type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }}
+    type=semver,pattern={{major}},value=${{ github.event.release.tag_name }},enable=${{ !startsWith(github.event.release.tag_name, 'v0.') }}
+    type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
 
 jobs:
+  # Stops before anything is pushed when the release's tag isn't a version, such as v1.2.3 or v1.3.0-rc.1.
+  check:
+    name: check the release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that the tag is vX.Y.Z
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' is not a version like v1.2.3; no images were built."
+            exit 1
+          fi
+
   build:
     name: ${{ matrix.image }} (${{ matrix.platform }})
+    needs: check
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -54,6 +78,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/limnos-${{ matrix.image }}
+          flavor: latest=false
+          tags: ${{ env.IMAGE_TAGS }}
 
       # Pushed by digest only; the merge job below tags the multi-platform image.
       - id: build
@@ -112,9 +138,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/limnos-${{ matrix.image }}
           flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=sha,format=long,prefix=,enable=${{ github.ref == 'refs/heads/master' }}
+          tags: ${{ env.IMAGE_TAGS }}
 
       - name: Tag the multi-platform image
         working-directory: ${{ runner.temp }}/digests

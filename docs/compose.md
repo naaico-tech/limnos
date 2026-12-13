@@ -22,7 +22,7 @@ The dbt worker is optional: start the stack with `docker compose up -d --scale w
 
 ## Published images
 
-To run released images instead of building them, pull them from the GitHub Container Registry (`ghcr.io/naaico-tech/limnos-quack`, `-gateway`, `-worker` and `-control`, for linux/amd64 and linux/arm64). `LIMNOS_VERSION` picks the release, by default the one this checkout's Helm chart names; a commit SHA on `master` also works. Pass `IMAGES=published` to every `make` command that starts services (`up`, `worker-smoke`, `restore`), or export it. The smoke test images are still built locally.
+To run released images instead of building them, pull them from the GitHub Container Registry (`ghcr.io/naaico-tech/limnos-quack`, `-gateway`, `-worker` and `-control`, for linux/amd64 and linux/arm64). `LIMNOS_VERSION` picks the release, by default the one this checkout's Helm chart names; `latest` is the newest full release. Images are published only for releases, so a commit on `master` has none. Pass `IMAGES=published` to every `make` command that starts services (`up`, `worker-smoke`, `restore`), or export it. The smoke test images are still built locally.
 
 ```bash
 make up IMAGES=published

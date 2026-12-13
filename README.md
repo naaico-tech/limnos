@@ -3,7 +3,7 @@
 **An open-source, self-hosted lakehouse on DuckDB 2.0 and DuckLake, with one governed SQL gateway for every client.**
 
 [![CI](https://github.com/naaico-tech/limnos/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/naaico-tech/limnos/actions/workflows/ci.yml)
-[![Images](https://github.com/naaico-tech/limnos/actions/workflows/images.yml/badge.svg?branch=master)](https://github.com/naaico-tech/limnos/actions/workflows/images.yml)
+[![Images](https://github.com/naaico-tech/limnos/actions/workflows/images.yml/badge.svg?event=release)](https://github.com/naaico-tech/limnos/actions/workflows/images.yml)
 [![Bench](https://github.com/naaico-tech/limnos/actions/workflows/bench.yml/badge.svg?branch=master)](https://github.com/naaico-tech/limnos/actions/workflows/bench.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Go version](https://img.shields.io/github/go-mod/go-version/naaico-tech/limnos?filename=gateway%2Fgo.mod)](gateway/go.mod)

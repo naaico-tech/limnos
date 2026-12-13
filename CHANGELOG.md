@@ -4,6 +4,8 @@ All notable changes to Limnos are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+- **Images:** container images are published only when a GitHub release is published, tagged with its version (`0.2.0`, `0.2` and `latest`; `X` too from 1.0.0 on). Pushes to `master` no longer publish images tagged with the commit SHA, and pushing a tag alone publishes nothing.
+
 ## [0.1.0] - 2026-12-12
 
 The first release. It contains:

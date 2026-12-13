@@ -148,7 +148,7 @@ The maintainers are listed in [MAINTAINERS.md](MAINTAINERS.md). A maintainer rev
 
 Limnos follows [Semantic Versioning](https://semver.org). Until 1.0.0, a minor version (0.x.0) may break compatibility, and the [changelog](CHANGELOG.md) says how to upgrade. Every user-visible change adds a line under **Unreleased** in `CHANGELOG.md`.
 
-A release is a `vX.Y.Z` tag on `master`. Pushing the tag builds and publishes the four images (`ghcr.io/naaico-tech/limnos-quack`, `-gateway`, `-worker` and `-control`) for linux/amd64 and linux/arm64. Before tagging, the maintainer sets the chart's `appVersion` (and bumps its `version`) in `deploy/helm/limnos/Chart.yaml`, moves the Unreleased notes under the new version, and runs the kind tests. See [docs/upgrade.md](docs/upgrade.md) for how upgrades are tested.
+A release is a GitHub release with a `vX.Y.Z` tag on `master`. Publishing the release builds and publishes the four images (`ghcr.io/naaico-tech/limnos-quack`, `-gateway`, `-worker` and `-control`) for linux/amd64 and linux/arm64, tagged `X.Y.Z`, `X.Y`, `X` (from 1.0.0 on) and `latest`; a pre-release such as `v1.3.0-rc.1` is tagged `1.3.0-rc.1` only. Pushing a tag, or merging to `master`, publishes no images. Before releasing, the maintainer sets the chart's `appVersion` (and bumps its `version`) in `deploy/helm/limnos/Chart.yaml`, moves the Unreleased notes under the new version, and runs the kind tests. See [docs/upgrade.md](docs/upgrade.md) for how upgrades are tested.
 
 ## Licence and sign-off
 

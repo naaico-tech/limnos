@@ -1,6 +1,6 @@
 # Runs the stack on the published images from GHCR instead of building them: `make up IMAGES=published`,
 # or `docker compose -f docker-compose.yml -f published.yml up -d --no-build`. LIMNOS_VERSION picks
-# the release (default: the Helm chart's appVersion), or a commit SHA on master.
+# the release (default: the Helm chart's appVersion), such as 0.1.0 or latest.
 # The smoke test images are still built locally.
 services:
   certs:

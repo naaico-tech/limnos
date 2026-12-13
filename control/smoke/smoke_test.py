@@ -676,10 +676,9 @@ check("an import never replaces a lake table it didn't make", status == 409 and 
 admin.post("/queries", sql=f"DROP TABLE lake.{clash}.orders")
 admin.post("/queries", sql=f"DROP SCHEMA lake.{clash}")
 status, body = admin.post(f"/connectors/{cid}/import", table=[orders])
-failed = (body.get("results") or [{}])[0]
-check("an import from a source that can't be reached says why, for that table",
-      status == 200 and failed.get("lake") == f"lake.src_{pg_name}.orders" and failed.get("error"), body)
-admin.post("/queries", sql=f"DROP SCHEMA IF EXISTS lake.src_{pg_name}")
+check("an import from a source the Quack servers haven't mounted says so instead of failing per table",
+      status == 400 and any(w in body.get("detail", "") for w in ("restart", "Not mounted yet", "can't be mounted")),
+      (status, body))
 status, _ = viewer.get(f"/connectors/{cid}/tables")
 check("the viewer cannot browse a source", status == 403, status)
 status, body = viewer.post(f"/connectors/{cid}/tables", mode="all")
@@ -723,8 +722,8 @@ _, body = admin.get("/connectors")
 check("and gone", pg_name not in {c["name"] for c in body["connectors"]})
 _, body = admin.get("/audit")
 mine = [(e["action"], e["target"]) for e in body["entries"] if e["target"] == pg_name]
-check("adding, importing, editing and deleting it are logged",
-      {("connector.create", pg_name), ("connector.tables", pg_name), ("connector.import", pg_name),
+check("adding, picking, editing and deleting it are logged",
+      {("connector.create", pg_name), ("connector.tables", pg_name),
        ("connector.update", pg_name), ("connector.delete", pg_name)} <= set(mine), mine)
 check("the audit log never holds the password", pg_password not in json.dumps(body))
 

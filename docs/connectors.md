@@ -44,7 +44,7 @@ There's no scanning the network for databases, on purpose: a connector names one
 The Tables page also lists each column's type, with the primary key in bold, and can copy the ticked tables into the lake. **Import ticked tables** copies them into one lake schema, `src_<source>` unless you name another. Every source then keeps its files in a folder of its own, `s3://<bucket>/data/src_<source>/<table>/`, since DuckLake stores each schema and table under the lake's data path. A table outside the source's `public` schema is named `<schema>_<table>`.
 
 - Each table is copied by one `CREATE OR REPLACE TABLE lake.src_pos.orders AS SELECT * FROM pos.public.orders`, sent through the gateway as you. Your grants apply, so you need write on the lake schema, and the statements show in the query history.
-- Tables must be mounted first: tick them and Save.
+- Tables must be mounted first: tick them and Save. Until the Quack servers serve them, the import is refused and says why: within 30 seconds of saving, or not until a restart for a source added since they started.
 - Importing again replaces each copy. An import never replaces a lake table it didn't make; pick another lake schema for that one.
 - A failure stops the import at that table. The tables before it stay imported, and the Tables page shows the error next to the table.
 - The copy's page in the Explorer says where it came from, how many rows it had and when, and the source's page links each imported table to its copy. Link to an import by its lake name or that page, not by its files: DuckLake replaces files as it compacts.

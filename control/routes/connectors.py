@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import need, session_token
 from db import DB, audit, connect
-from lake import lake_tables, run_query
+from lake import lake_query, lake_tables, lit, run_query
 from web import bad, done, page
 
 env = os.environ
@@ -344,6 +344,7 @@ def run_import(request, cid, tables, schema, user):
                     (not m and n.lower() in existing):
                 raise HTTPException(409, f"lake.{schema}.{n} exists and wasn't imported from {c['name']}.{s}.{t}, "
                                          "so it won't be replaced: give another lake schema")
+        not_mounted(c["name"], tables)
         token = session_token(conn, request, user)
         try:
             run_query(token, f"CREATE SCHEMA IF NOT EXISTS {quoted('lake', schema)}")
@@ -370,6 +371,31 @@ def run_import(request, cid, tables, schema, user):
         audit(conn, user["username"], "connector.import", c["name"], schema=schema,
               tables=[r["lake"] for r in results if not r["error"]], failed=[r["lake"] for r in results if r["error"]])
     return done(request, f"/connectors/{cid}/tables", results=results)
+
+
+def not_mounted(name, tables):
+    """Refuse an import whose tables the Quack servers don't serve yet, saying why from their mount state (a source
+    added after they started waits for their restart) rather than leaving each table to fail with "does not exist"."""
+    try:
+        # shortcut: one Quack server answers for all, as on the Catalog page.
+        views = {(r["schema_name"], r["view_name"]) for r in lake_query(
+            f"SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = {lit(name)}")}
+        missing = [t for t in tables if tuple(t) not in views]
+        mount = missing and next(iter(lake_query(
+            f"SELECT state, error FROM memory.main.connector_mounts WHERE name = {lit(name)}")), None)
+    except Exception as e:
+        raise HTTPException(502, "Could not read the lake: " + str(e).splitlines()[0])
+    if not missing:
+        return
+    state, error = (mount["state"], mount["error"]) if mount else (None, None)
+    if state == "restart needed":
+        bad(f"{name} isn't mounted until the Quack servers restart ({error}): restart them, then import")
+    if state == "disabled":
+        bad(f"{name} is disabled: enable it, then import")
+    if state == "error":
+        bad(f"{name} can't be mounted: {error}")
+    bad("Not mounted yet: " + ", ".join(".".join(t) for t in missing) +
+        ". The Quack servers pick up sources and ticked tables within 30 seconds: try again shortly")
 
 
 @router.post("/connectors/{cid}/delete")

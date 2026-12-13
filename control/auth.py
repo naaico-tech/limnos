@@ -246,3 +246,13 @@ def issue_token(conn, actor, uid, username, name, expires_minutes):
         audit(conn, actor, "token.create", username, token=row["id"], name=name,
               **({"minutes": expires_minutes} if expires_minutes else {}))
     return {"id": row["id"], "name": name, "token": token, "expires_at": row["expires_at"]}  # shown once, never stored
+
+
+def sees_project(conn, user, schema):
+    """Whether user may read a project's run logs and artifacts, which can show its data and SQL: they run
+    projects, or one of their roles grants read on the project's whole target schema."""
+    if user["perms"] & {"projects.manage", "runs.trigger"}:
+        return True
+    return conn.execute("SELECT 1 FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role "
+                        "WHERE ur.user_id = %s AND lower(g.schema_name) = %s AND g.table_name IS NULL",
+                        [user["id"], schema]).fetchone() is not None

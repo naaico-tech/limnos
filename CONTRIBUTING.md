@@ -57,7 +57,8 @@ The gateway keeps one file per concern; the control plane is moving to the same 
 | `routes/projects.py` | dbt projects, their webhooks, schedules and project tokens, and runs with their logs, artifacts and lineage |
 | `routes/connectors.py` | Connectors: their types and option patterns, sealed secrets, checking them, and picking a source's tables |
 | `routes/queries.py` | Reading data: the Data page, the Queries page and its history and saved queries, the lake and catalog endpoints |
-| `app.py` | Start-up and background jobs, and the routes that haven't moved to their own file yet |
+| `routes/admin.py` | Running the platform: the audit log, the workers page and killing a query, the settings page, the connect page |
+| `app.py` | Start-up and background jobs, error pages, sign-in and the overview, and including each router |
 
 ## Development setup
 

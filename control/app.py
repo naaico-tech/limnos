@@ -38,7 +38,7 @@ from auth import (
     oauth, session_token, sso_sign_in, start_session,
 )
 from db import DB, MIGRATE, SCHEMA, audit, connect, gateway_role, lock
-from lake import QUERY_ROWS, lake_query, lake_tables, lit, run_query, s3, shown
+from lake import QUERY_ROWS, lake_query, lake_tables, lit, run_query, s3
 from routes import connectors, projects, roles, users
 from routes.projects import RUNS, add_service_account, manifest_graph, sees_project
 from web import bad, done, page, templates, wants_json

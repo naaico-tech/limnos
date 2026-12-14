@@ -1,6 +1,5 @@
 """dbt projects: their pages, webhooks, schedules and project tokens, and the runs the workers make of them,
 with each run's log, artifacts, lineage and timeline."""
-import functools
 import hashlib
 import hmac
 import json
@@ -8,7 +7,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 from typing import Annotated
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -16,9 +15,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 import cron
-from auth import issue_token, need, own_project
+from auth import issue_token, need, own_project, sees_project
 from db import DB, audit, connect
-from lake import s3
+from lake import manifest_graph, s3
 from web import bad, done, page, wants_json
 
 router = APIRouter()
@@ -300,16 +299,6 @@ def runs(request: Request, conn: DB, user=need("view")):
     return page(request, "runs.html", user, runs=conn.execute(RUNS + "ORDER BY r.id DESC LIMIT 200").fetchall())
 
 
-def sees_project(conn, user, schema):
-    """Whether user may read a project's run logs and artifacts, which can show its data and SQL: they run
-    projects, or one of their roles grants read on the project's whole target schema."""
-    if user["perms"] & {"projects.manage", "runs.trigger"}:
-        return True
-    return conn.execute("SELECT 1 FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role "
-                        "WHERE ur.user_id = %s AND lower(g.schema_name) = %s AND g.table_name IS NULL",
-                        [user["id"], schema]).fetchone() is not None
-
-
 @router.get("/runs/{rid}")
 def run(request: Request, conn: DB, rid: int, user=need("view", token=True)):
     row = conn.execute(RUNS.replace("r.retry_of,", "r.retry_of, r.log, r.results, r.artifacts, r.artifact_prefix, "
@@ -329,58 +318,6 @@ def run(request: Request, conn: DB, rid: int, user=need("view", token=True)):
     del row["artifact_prefix"]
     return page(request, "run.html", user, run=row, timeline=timeline(row["results"]), lineage=graph,
                 lineage_error=graph_error)
-
-
-LINEAGE_KINDS = ("model", "seed", "snapshot", "source")
-NODE_W, NODE_H, COL_GAP, ROW_GAP = 190, 30, 70, 12  # lineage boxes and the space between them, in pixels
-
-
-@functools.lru_cache(maxsize=32)
-def manifest_graph(prefix):
-    """The run's models, seeds, snapshots and sources from its manifest.json, laid out left to right: each column one
-    step further from the sources than the furthest thing it depends on. A run's artifacts never change, so it's cached."""
-    with s3().open_input_stream(prefix.removeprefix("s3://") + "manifest.json") as f:
-        manifest = json.loads(f.read())
-    every = {**manifest["nodes"], **manifest.get("sources", {})}
-    nodes = {uid: n for uid, n in every.items() if n.get("resource_type") in LINEAGE_KINDS}
-    parents = {uid: [p for p in (n.get("depends_on") or {}).get("nodes", []) if p in nodes] for uid, n in nodes.items()}
-    tested = {}  # node -> the tests on it, so a failed test can mark what it tests
-    for uid, n in every.items():
-        if n.get("resource_type") == "test":
-            for p in (n.get("depends_on") or {}).get("nodes", []):
-                tested.setdefault(p, []).append(uid)
-    rank = {}
-
-    def depth(uid, seen=()):
-        if uid not in rank:
-            rank[uid] = 1 + max((depth(p, seen + (uid,)) for p in parents[uid] if p not in seen), default=-1)
-        return rank[uid]
-    columns = {}
-    for uid in sorted(nodes):
-        columns.setdefault(depth(uid), []).append(uid)
-    row = {}
-    for c in sorted(columns):  # within a column, sit each node near the average row of what it depends on
-        columns[c].sort(key=lambda u: (sum(row[p] for p in parents[u]) / len(parents[u]) if parents[u] else -1, u))
-        row.update((u, i) for i, u in enumerate(columns[c]))
-    at = {u: (rank[u] * (NODE_W + COL_GAP), row[u] * (NODE_H + ROW_GAP)) for u in nodes}
-    boxes = []
-    for uid, n in nodes.items():
-        kind = n["resource_type"]
-        name = f"{n['source_name']}.{n['name']}" if kind == "source" else n["name"]
-        table = (n.get("config") or {}).get("materialized") != "ephemeral" and n.get("database") == "lake"  # views have pages too
-        boxes.append({"uid": uid, "kind": kind, "x": at[uid][0], "y": at[uid][1], "tests": tested.get(uid, []),
-                      "parents": parents[uid], "name": name,
-                      "relation": f"{n['schema']}.{n.get('identifier') or n.get('alias') or n['name']}".lower()
-                                  if n.get("database") == "lake" else None,  # what it builds in the lake, view or table
-                      "label": name if len(name) <= 22 else name[:21] + "…",  # what fits in a box at 12px mono
-                      "href": f"/data/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
-                              if table else None})
-    # shortcut: an edge that skips a column runs straight behind boxes in between; route around them if that misleads
-    edges = [f"M{at[p][0] + NODE_W} {at[p][1] + NODE_H / 2} C{at[p][0] + NODE_W + COL_GAP / 2} {at[p][1] + NODE_H / 2} "
-             f"{at[u][0] - COL_GAP / 2} {at[u][1] + NODE_H / 2} {at[u][0]} {at[u][1] + NODE_H / 2}"
-             for u in nodes for p in parents[u]]
-    return {"width": max(x for x, _ in at.values()) + NODE_W if at else 0,
-            "height": max(y for _, y in at.values()) + NODE_H if at else 0, "boxes": boxes, "edges": edges}
 
 
 def lineage(graph, results):

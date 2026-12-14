@@ -50,13 +50,15 @@ The gateway keeps one file per concern; the control plane is moving to the same 
 |---|---|
 | `db.py` | The control tables (`SCHEMA`), the database connection and the `DB` request dependency, advisory locks, the audit log, the gateway's own login |
 | `web.py` | Answering a request: `page()` for HTML or JSON, `done()` after a change, `bad()` for a 400 |
-| `auth.py` | Who is asking: sessions, tokens, `need()`, permissions and built-in roles, passwords, single sign-on |
-| `lake.py` | Reading the lake: SQL through the gateway (`lake_query`), the object store (`s3()`), quoting a SQL literal |
+| `auth.py` | Who is asking: sessions, tokens, `need()`, permissions and built-in roles, who may see a project's runs (`sees_project`), passwords, single sign-on |
+| `lake.py` | Reading the lake: SQL through the gateway (`lake_query`), the object store (`s3()`), quoting a SQL literal, a dbt run's lineage graph (`manifest_graph`) |
 | `routes/users.py` | Users, invites, your own password, personal tokens. Each file in `routes/` has one `router`, which `app.py` includes; it may import from the files above, never from `app.py` |
 | `routes/roles.py` | Roles, their permissions, and data and connector grants |
 | `routes/projects.py` | dbt projects, their webhooks, schedules and project tokens, and runs with their logs, artifacts and lineage |
 | `routes/connectors.py` | Connectors: their types and option patterns, sealed secrets, checking them, and picking a source's tables |
-| `app.py` | Start-up and background jobs, and the routes that haven't moved to their own file yet |
+| `routes/queries.py` | Reading data: the Data page, the Queries page and its history and saved queries, the lake and catalog endpoints |
+| `routes/admin.py` | Running the platform: the audit log, the workers page and killing a query, the settings page, the connect page |
+| `app.py` | Start-up and background jobs, error pages, sign-in and the overview, and including each router |
 
 ## Development setup
 

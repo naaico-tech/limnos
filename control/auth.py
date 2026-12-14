@@ -1,8 +1,6 @@
 """Who is asking: sessions, personal and service-account tokens, permissions and roles, passwords, and
 single sign-on over OpenID Connect."""
-import base64
 import hashlib
-import hmac
 import os
 import re
 import secrets
@@ -250,18 +248,11 @@ def issue_token(conn, actor, uid, username, name, expires_minutes):
     return {"id": row["id"], "name": name, "token": token, "expires_at": row["expires_at"]}  # shown once, never stored
 
 
-def session_token(conn, request, user):
-    """The signed-in session's own personal token for the gateway, so the user's grants apply exactly as for a
-    SQL client and never the break-glass token. It is derived from the session cookie, so it is never stored,
-    and its row is tied to the session: sign-out, expiry or disabling the user removes it."""
-    cookie = request.cookies[COOKIE]
-    token = "dh_" + base64.urlsafe_b64encode(
-        hmac.new(cookie.encode(), b"limnos queries page", hashlib.sha256).digest()).decode().rstrip("=")
-    name = "Queries page, signed-in session"
-    with conn.transaction():
-        if conn.execute("INSERT INTO control.api_tokens (user_id, name, token_hash, hint, session_hash, expires_at) "
-                        "SELECT %s, %s, %s, %s, token_hash, expires_at FROM control.sessions WHERE token_hash = %s "
-                        "ON CONFLICT (token_hash) DO NOTHING RETURNING id",
-                        [user["id"], name, sha(token), token[:7], sha(cookie)]).fetchone():
-            audit(conn, user["username"], "token.create", user["username"], name=name)
-    return token
+def sees_project(conn, user, schema):
+    """Whether user may read a project's run logs and artifacts, which can show its data and SQL: they run
+    projects, or one of their roles grants read on the project's whole target schema."""
+    if user["perms"] & {"projects.manage", "runs.trigger"}:
+        return True
+    return conn.execute("SELECT 1 FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role "
+                        "WHERE ur.user_id = %s AND lower(g.schema_name) = %s AND g.table_name IS NULL",
+                        [user["id"], schema]).fetchone() is not None

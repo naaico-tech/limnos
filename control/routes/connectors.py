@@ -14,9 +14,10 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
-from auth import need, session_token
+from auth import need
 from db import DB, audit, connect
-from lake import lake_query, lake_tables, lit, run_query
+from lake import lake_query, lake_tables, lit
+from routes.queries import run_query, session_token
 from web import bad, done, page
 
 env = os.environ

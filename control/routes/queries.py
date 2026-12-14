@@ -55,9 +55,13 @@ def sources_for(conn, user):
     except Exception as e:
         error = str(e).splitlines()[0]
     manage = "connectors.manage" in user["perms"]
+    in_lake = {(r["connector"], r["source_schema"], r["source_table"]): f'{r["lake_schema"]}.{r["lake_table"]}'
+               for r in conn.execute("SELECT connector, source_schema, source_table, lake_schema, lake_table "
+                                     "FROM control.imports WHERE rows IS NOT NULL").fetchall()}
     for s in sources:
         s["mount"] = mounts.get(s["name"])
-        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v} for k, v in columns.get(s["name"], {}).items()]
+        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v, "in_lake": in_lake.get((s["name"], *k))}
+                       for k, v in columns.get(s["name"], {}).items()]
         if not manage:  # errors can name the host and login
             del s["checked_at"], s["check_error"]
             if s["mount"]:
@@ -169,7 +173,11 @@ def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str
     tab = tab if tab in TABLE_TABS else "columns"
     out = {"catalog": catalog, "schema": schema, "table": table, "kind": kind, "readable": readable, "columns": columns,
            "tab": tab, "snapshots": [], "error": None, "preview": None, "preview_error": None, "lineage": None,
-           "lineage_error": None}
+           "lineage_error": None, "imported": None}
+    if catalog == "lake" and readable:
+        out["imported"] = conn.execute(
+            "SELECT connector, source_schema, source_table, rows, error, imported_by, imported_at FROM control.imports "
+            "WHERE lake_schema = %s AND lower(lake_table) = lower(%s)", [schema, table]).fetchone()
     if catalog == "lake" and kind == "table":
         try:
             # A snapshot's changes name the table as schema.table when it is created and by its DuckLake

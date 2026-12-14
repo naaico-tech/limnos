@@ -198,6 +198,21 @@ CREATE TABLE IF NOT EXISTS control.connector_grants (
     connector text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
     PRIMARY KEY (role, connector)
 );
+-- Source tables copied into the lake from the Tables page: what each lake table came from and how its last import
+-- went. An import replaces only lake tables listed here, never one made another way.
+CREATE TABLE IF NOT EXISTS control.imports (
+    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    connector     text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
+    source_schema text NOT NULL,
+    source_table  text NOT NULL,
+    lake_schema   text NOT NULL,
+    lake_table    text NOT NULL,
+    rows          bigint,
+    error         text,
+    imported_by   text NOT NULL,
+    imported_at   timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (lake_schema, lake_table)
+);
 CREATE TABLE IF NOT EXISTS control.saved_queries (  -- the Queries page's saved statements, each user's own
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id    bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,

@@ -11,6 +11,12 @@
   <span aria-current="page">{{ table }}</span></nav>
 <div class="page-head"><h1>{{ schema }}.{{ table }}{% if kind == 'view' %} <span class="badge">view</span>{% endif %}</h1>
   {% if readable and 'sql.run' in me.perms %}<a class="button" href="/queries?sql={{ ('SELECT * FROM "' ~ catalog ~ '"."' ~ schema ~ '"."' ~ table ~ '" LIMIT 100') | urlencode }}">Query</a>{% endif %}</div>
+{% if imported %}{% set src = imported.connector ~ '.' ~ imported.source_schema ~ '.' ~ imported.source_table %}
+<p class="muted">Imported from <a href="/data/{{ imported.connector | urlencode }}/{{ imported.source_schema | urlencode }}/{{ imported.source_table | urlencode }}"><code>{{ src }}</code></a>
+  {%- if imported.rows is not none %}: {{ '{:,}'.format(imported.rows) }} rows, <time>{{ imported.imported_at.strftime('%Y-%m-%d %H:%M') }}</time> by {{ imported.imported_by }}{% endif %}.
+  Each import replaces this copy.</p>
+{% if imported.error %}<p class="error" role="alert">The last import failed: {{ imported.error }}</p>{% endif %}
+{% endif %}
 {% set items = [('columns', base ~ '?tab=columns', 'Columns'), ('preview', base ~ '?tab=preview', 'Preview')] %}
 {% if catalog == 'lake' and kind == 'table' %}{% set items = items + [('history', base ~ '?tab=history', 'History')] %}{% endif %}
 {% set items = items + [('permissions', base ~ '?tab=permissions', 'Permissions')] %}

@@ -65,11 +65,12 @@ whoever manages users for a role that grants it.</p>
   {% if s.type == 'postgres' %}<a href="/connectors/{{ s.id }}/tables">Pick its tables</a>{% endif %}</p>{% endif %}
 {% if s.readable and s.tables %}
 <table data-table>
-  <thead><tr><th data-dh-filter>Schema</th><th>Table</th><th>Columns</th></tr></thead>
+  <thead><tr><th data-dh-filter>Schema</th><th>Table</th><th>Columns</th><th>In lake</th></tr></thead>
   <tbody>
   {% for t in s.tables %}
   <tr><td>{{ t.schema }}</td><td><a href="/data/{{ s.name | urlencode }}/{{ t.schema | urlencode }}/{{ t.name | urlencode }}">{{ t.name }}</a></td>
-      <td class="num">{{ t.columns | length }}</td></tr>
+      <td class="num">{{ t.columns | length }}</td>
+      <td>{% if t.in_lake %}{% set l = t.in_lake.split('.', 1) %}<a href="/data/lake/{{ l[0] | urlencode }}/{{ l[1] | urlencode }}"><code>{{ t.in_lake }}</code></a>{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>

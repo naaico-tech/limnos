@@ -658,6 +658,27 @@ check("picking tables is saved", status == 200, body)
 _, body = admin.get("/connectors")
 check("each once", {c["name"]: c for c in body["connectors"]}[pg_name]["tables"] == [["hr", "pay"], ["public", "orders"]],
       {c["name"]: c for c in body["connectors"]}[pg_name])
+orders = '["public","orders"]'
+for label, form, why in (("nothing ticked", {}, "Tick at least one"),
+                         ("a table that isn't mounted", {"table": ['["public","customers"]']}, "Mount these first"),
+                         ("a lake schema that isn't a lowercase identifier", {"table": [orders], "schema": "Raw"}, "lowercase")):
+    status, body = admin.post(f"/connectors/{cid}/import", **form)
+    check(f"importing {label} is refused", status == 400 and why in body.get("detail", ""), (status, body))
+status, body = viewer.post(f"/connectors/{cid}/import", table=[orders])
+check("the viewer cannot import a source", status == 403, body)
+clash = f"smoke_import_{SUFFIX}"
+admin.post("/queries", sql=f"CREATE SCHEMA lake.{clash}")
+status, body = admin.post("/queries", sql=f"CREATE TABLE lake.{clash}.orders AS SELECT 1 AS x")
+check("a table made by hand in the lake", status == 200 and not body.get("error"), body)
+status, body = admin.post(f"/connectors/{cid}/import", table=[orders], schema=clash)
+check("an import never replaces a lake table it didn't make", status == 409 and "won't be replaced" in body.get("detail", ""),
+      (status, body))
+admin.post("/queries", sql=f"DROP TABLE lake.{clash}.orders")
+admin.post("/queries", sql=f"DROP SCHEMA lake.{clash}")
+status, body = admin.post(f"/connectors/{cid}/import", table=[orders])
+check("an import from a source the Quack servers haven't mounted says so instead of failing per table",
+      status == 400 and any(w in body.get("detail", "") for w in ("restart", "Not mounted yet", "can't be mounted")),
+      (status, body))
 status, _ = viewer.get(f"/connectors/{cid}/tables")
 check("the viewer cannot browse a source", status == 403, status)
 status, body = viewer.post(f"/connectors/{cid}/tables", mode="all")
@@ -701,9 +722,9 @@ _, body = admin.get("/connectors")
 check("and gone", pg_name not in {c["name"] for c in body["connectors"]})
 _, body = admin.get("/audit")
 mine = [(e["action"], e["target"]) for e in body["entries"] if e["target"] == pg_name]
-check("adding, editing and deleting it are logged",
-      {("connector.create", pg_name), ("connector.tables", pg_name), ("connector.update", pg_name),
-       ("connector.delete", pg_name)} <= set(mine), mine)
+check("adding, picking, editing and deleting it are logged",
+      {("connector.create", pg_name), ("connector.tables", pg_name),
+       ("connector.update", pg_name), ("connector.delete", pg_name)} <= set(mine), mine)
 check("the audit log never holds the password", pg_password not in json.dumps(body))
 
 print("Audit log:")

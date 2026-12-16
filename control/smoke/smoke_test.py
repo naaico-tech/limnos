@@ -679,6 +679,28 @@ status, body = admin.post(f"/connectors/{cid}/import", table=[orders])
 check("an import from a source the Quack servers haven't mounted says so instead of failing per table",
       status == 400 and any(w in body.get("detail", "") for w in ("restart", "Not mounted yet", "can't be mounted")),
       (status, body))
+yearly = "0 0 1 1 *"
+for label, form, why in (("without a cron expression", {"table": [orders]}, "Schedule"),
+                         ("with nothing ticked", {"cron": yearly}, "Tick at least one"),
+                         ("by a column of a source that can't be reached",
+                          {"table": [orders], "updated": '["public","orders","updated_at"]', "cron": yearly}, "Could not read the columns")):
+    status, body = admin.post(f"/connectors/{cid}/sync", **form)
+    check(f"a scheduled import {label} is refused", status == 400 and why in body.get("detail", ""), (status, body))
+status, body = viewer.post(f"/connectors/{cid}/sync", table=[orders], cron=yearly)
+check("the viewer cannot schedule an import", status == 403, body)
+status, body = admin.post(f"/connectors/{cid}/sync", table=[orders, '["hr","pay"]'], cron=yearly)
+sync = body.get("id")
+check("a scheduled import becomes a project", status == 200 and sync, body)
+status, body = admin.post(f"/connectors/{cid}/sync", table=[orders], cron=yearly)
+check("saving it again changes that project", status == 200 and body.get("id") == sync, body)
+_, body = admin.get(f"/projects/{sync}?tab=tables")
+check("which now copies only the tables ticked the second time",
+      [i["source_table"] for i in body.get("imports", [])] == ["orders"], body.get("imports"))
+check("on one schedule", len(admin.get(f"/projects/{sync}?tab=schedule")[1].get("schedules", [])) == 1)
+run = wait_for(admin, admin.post(f"/projects/{sync}/run")[1].get("id"))
+check("its run goes through the gateway as its own service account, which has no role yet",
+      run["status"] == "failed" and [r["status"] for r in run["results"] or []] == ["error"]
+      and "Run SQL" in run["results"][0]["message"], run["results"] or run["log"])
 status, _ = viewer.get(f"/connectors/{cid}/tables")
 check("the viewer cannot browse a source", status == 403, status)
 status, body = viewer.post(f"/connectors/{cid}/tables", mode="all")
@@ -718,6 +740,7 @@ _, body = admin.get("/connectors")
 check("the password is still stored", {c["name"]: c for c in body["connectors"]}[pg_name]["has_secret"] is True)
 status, body = admin.post(f"/connectors/{cid}/delete")
 check("the connector is deleted", status == 200, body)
+check("and its scheduled import stops", admin.get(f"/projects/{sync}?tab=schedule")[1].get("schedules") == [])
 _, body = admin.get("/connectors")
 check("and gone", pg_name not in {c["name"] for c in body["connectors"]})
 _, body = admin.get("/audit")

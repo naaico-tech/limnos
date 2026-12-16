@@ -14,7 +14,9 @@
 {% if imported %}{% set src = imported.connector ~ '.' ~ imported.source_schema ~ '.' ~ imported.source_table %}
 <p class="muted">Imported from <a href="/data/{{ imported.connector | urlencode }}/{{ imported.source_schema | urlencode }}/{{ imported.source_table | urlencode }}"><code>{{ src }}</code></a>
   {%- if imported.rows is not none %}: {{ '{:,}'.format(imported.rows) }} rows, <time>{{ imported.imported_at.strftime('%Y-%m-%d %H:%M') }}</time> by {{ imported.imported_by }}{% endif %}.
-  Each import replaces this copy.</p>
+  {% if imported.updated_column %}Each scheduled run adds the rows changed since the last, by <code>{{ imported.updated_column }}</code>.
+  {%- else %}Each import replaces this copy.{% endif %}
+  {%- if imported.project_id %} <a href="/projects/{{ imported.project_id }}?tab=tables">Its schedule</a>.{% endif %}</p>
 {% if imported.error %}<p class="error" role="alert">The last import failed: {{ imported.error }}</p>{% endif %}
 {% endif %}
 {% set items = [('columns', base ~ '?tab=columns', 'Columns'), ('preview', base ~ '?tab=preview', 'Preview')] %}

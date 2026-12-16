@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime, timezone
 from typing import Annotated
 
 import psycopg
@@ -14,9 +15,11 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
+import cron
 from auth import need
 from db import DB, audit, connect
 from lake import lake_query, lake_tables, lit
+from routes.projects import add_service_account
 from routes.queries import run_query, session_token
 from web import bad, done, page
 
@@ -227,6 +230,26 @@ def browse_source(c, secret):
         return pg.execute(BROWSE, {"schema": o.get("schema"), "limit": BROWSE_LIMIT + 1}).fetchall()
 
 
+def scan(c):
+    """browse_source with the connector's sealed password: (its tables, None), or ([], what went wrong)."""
+    try:
+        return browse_source(c, json.loads(CONNECTOR_BOX.decrypt(c["secret"])) if c["secret"] and CONNECTOR_BOX else {}), None
+    except InvalidToken:
+        return [], "Its secret was saved under another CONNECTOR_KEY: enter the password again"
+    except psycopg.Error as e:
+        return [], (str(e).strip().splitlines() or [type(e).__name__])[0]
+
+
+TIMES = re.compile(r"date|timestamp(\(\d\))? with(out)? time zone")
+
+
+def updated_choices(t):
+    """The columns of a browsed table a user may nominate as its last-updated one: its dates and timestamps. None
+    qualifies without a primary key, since a changed row then can't be matched to its copy."""
+    columns = t["columns"] or []
+    return [c["name"] for c in columns if TIMES.fullmatch(c["type"])] if any(c["key"] for c in columns) else []
+
+
 @router.get("/connectors/{cid}/tables")
 def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
     """Browse a PostgreSQL source and pick the tables to mount. Records when it was checked and what went wrong."""
@@ -236,27 +259,26 @@ def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors
         raise HTTPException(404, "No such connector")
     if c["type"] != "postgres" or c["role"] != "source":
         bad("Only PostgreSQL sources can be browsed")
-    tables, error = [], None
-    try:
-        secret = json.loads(CONNECTOR_BOX.decrypt(c["secret"])) if c["secret"] and CONNECTOR_BOX else {}
-        tables = browse_source(c, secret)
-    except InvalidToken:
-        error = "Its secret was saved under another CONNECTOR_KEY: enter the password again"
-    except psycopg.Error as e:
-        error = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    tables, error = scan(c)
     conn.execute("UPDATE control.connectors SET checked_at = now(), check_error = %s WHERE id = %s", [error, cid])
     picked = {tuple(t) for t in c["tables"]} if c["tables"] is not None else None
     imported = {(r["source_schema"], r["source_table"]): r for r in conn.execute(
-        "SELECT source_schema, source_table, lake_schema, lake_table, rows, error, imported_at FROM control.imports "
-        "WHERE connector = %s", [c["name"]]).fetchall()}
+        "SELECT i.source_schema, i.source_table, i.lake_schema, i.lake_table, i.rows, i.error, i.imported_at, "
+        "       i.updated_column, i.project_id, p.name AS project FROM control.imports i "
+        "LEFT JOIN control.projects p ON p.id = i.project_id WHERE i.connector = %s", [c["name"]]).fetchall()}
+    schedule = conn.execute("SELECT s.cron FROM control.schedules s JOIN control.projects p ON p.id = s.project_id "
+                            "WHERE p.name = %s", [sync_name(c["name"], "src_" + c["name"])]).fetchone()
     for t in tables:
         t["key"] = json.dumps([t["schema"], t["name"]])
         t["picked"] = picked is None or (t["schema"], t["name"]) in picked
         t["imported"] = imported.get((t["schema"], t["name"]))
+        # A creation time doesn't change when the row does, so the page warns about one by its name.
+        t["updated_choices"] = [{"name": n, "value": json.dumps([t["schema"], t["name"], n]),
+                                 "creation": re.search("creat|insert|added", n, re.I) is not None} for n in updated_choices(t)]
     gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
     return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
                 tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
-                error=error, lake_schema="src_" + c["name"])
+                error=error, lake_schema="src_" + c["name"], cron=schedule and schedule["cron"])
 
 
 @router.post("/connectors/{cid}/tables")
@@ -311,40 +333,48 @@ async def import_tables(request: Request, cid: int, user=need("connectors.manage
     return await run_in_threadpool(run_import, request, cid, ticked(form), (form.get("schema") or "").strip(), user)
 
 
+def import_targets(conn, cid, tables, schema):
+    """Check that the tables of source cid may be copied into a lake schema (src_<source> unless one is given).
+    Returns the connector, the schema and each table's (source schema, source table, lake table)."""
+    if not tables:
+        bad("Tick at least one table to import")
+    c = conn.execute("SELECT name, type, role, options, secret, tables FROM control.connectors WHERE id = %s",
+                     [cid]).fetchone()
+    if not c:
+        raise HTTPException(404, "No such connector")
+    if c["type"] != "postgres" or c["role"] != "source":
+        bad("Only PostgreSQL sources can be imported")
+    schema = schema or "src_" + c["name"]
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
+        bad("The lake schema must be lowercase letters, digits and underscores")
+    if c["tables"] is not None and (unmounted := [t for t in tables if t not in c["tables"]]):
+        bad("Mount these first, by ticking them and saving: " + ", ".join(".".join(t) for t in unmounted))
+    targets = [(s, t, lake_name(s, t)) for s, t in tables]
+    if len({n.lower() for *_, n in targets}) < len(targets):
+        bad("Two of these tables would get the same name in the lake")
+    made = {r["lake_table"].lower(): r for r in conn.execute(
+        "SELECT connector, source_schema, source_table, lake_table FROM control.imports WHERE lake_schema = %s",
+        [schema]).fetchall()}
+    try:
+        existing = {r["table_name"].lower() for r in lake_tables() if r["schema_name"].lower() == schema}
+    except Exception as e:
+        raise HTTPException(502, "Could not read the lake: " + str(e).splitlines()[0])
+    for s, t, n in targets:
+        m = made.get(n.lower())
+        if (m and (m["connector"], m["source_schema"], m["source_table"]) != (c["name"], s, t)) or \
+                (not m and n.lower() in existing):
+            raise HTTPException(409, f"lake.{schema}.{n} exists and wasn't imported from {c['name']}.{s}.{t}, "
+                                     "so it won't be replaced: give another lake schema")
+    return c, schema, targets
+
+
 def run_import(request, cid, tables, schema, user):
     """Each table is one CREATE OR REPLACE TABLE … AS, sent through the coordinator as the signed-in user, so their
     grants and the statement log apply as for any query. A failure stops at that table; the ones before it stay.
     An import replaces only lake tables it made itself, as control.imports records them."""
-    # shortcut: runs inside the request, so the browser waits for the whole copy; move it to a run for big tables.
-    if not tables:
-        bad("Tick at least one table to import")
+    # shortcut: runs inside the request, so the browser waits for the whole copy; schedule big tables instead.
     with connect() as conn:
-        c = conn.execute("SELECT name, type, role, tables FROM control.connectors WHERE id = %s", [cid]).fetchone()
-        if not c:
-            raise HTTPException(404, "No such connector")
-        if c["type"] != "postgres" or c["role"] != "source":
-            bad("Only PostgreSQL sources can be imported")
-        schema = schema or "src_" + c["name"]
-        if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
-            bad("The lake schema must be lowercase letters, digits and underscores")
-        if c["tables"] is not None and (unmounted := [t for t in tables if t not in c["tables"]]):
-            bad("Mount these first, by ticking them and saving: " + ", ".join(".".join(t) for t in unmounted))
-        targets = [(s, t, lake_name(s, t)) for s, t in tables]
-        if len({n.lower() for *_, n in targets}) < len(targets):
-            bad("Two of these tables would get the same name in the lake")
-        made = {r["lake_table"].lower(): r for r in conn.execute(
-            "SELECT connector, source_schema, source_table, lake_table FROM control.imports WHERE lake_schema = %s",
-            [schema]).fetchall()}
-        try:
-            existing = {r["table_name"].lower() for r in lake_tables() if r["schema_name"].lower() == schema}
-        except Exception as e:
-            raise HTTPException(502, "Could not read the lake: " + str(e).splitlines()[0])
-        for s, t, n in targets:
-            m = made.get(n.lower())
-            if (m and (m["connector"], m["source_schema"], m["source_table"]) != (c["name"], s, t)) or \
-                    (not m and n.lower() in existing):
-                raise HTTPException(409, f"lake.{schema}.{n} exists and wasn't imported from {c['name']}.{s}.{t}, "
-                                         "so it won't be replaced: give another lake schema")
+        c, schema, targets = import_targets(conn, cid, tables, schema)
         not_mounted(c["name"], tables)
         token = session_token(conn, request, user)
         try:
@@ -372,6 +402,79 @@ def run_import(request, cid, tables, schema, user):
         audit(conn, user["username"], "connector.import", c["name"], schema=schema,
               tables=[r["lake"] for r in results if not r["error"]], failed=[r["lake"] for r in results if r["error"]])
     return done(request, f"/connectors/{cid}/tables", results=results)
+
+
+def sync_name(connector, schema):
+    """The name of the project that keeps a source's copies in one lake schema up to date."""
+    return f"import {connector} into {schema}"
+
+
+@router.post("/connectors/{cid}/sync")
+async def sync_tables(request: Request, cid: int, user=need("connectors.manage")):
+    """Copy the ticked tables on a schedule. updated nominates tables' last-updated columns, each a JSON
+    [schema, table, column]; a ticked table without one is replaced on every run."""
+    if "projects.manage" not in user["perms"]:
+        raise HTTPException(403, "A scheduled import is a project: it also needs the permission to manage projects")
+    form = await request.form()
+    updated = {}
+    for v in filter(None, form.getlist("updated")):
+        try:
+            s, t, column = json.loads(v)
+            updated[s, t] = column
+        except (TypeError, ValueError):
+            bad("A last-updated column is not valid")
+    return await run_in_threadpool(save_sync, request, cid, ticked(form), (form.get("schema") or "").strip(), updated,
+                                   " ".join((form.get("cron") or "").split()), user)
+
+
+def save_sync(request, cid, tables, schema, updated, cron_expr, user):
+    """Create the project of kind import that copies these tables into schema, or make an existing one copy exactly
+    these on this schedule. Its runs go through the coordinator as its own service account (worker/import_tables.py)."""
+    try:
+        next_run = cron.next_after(cron_expr, datetime.now(timezone.utc))
+    except ValueError as e:
+        bad(f"Schedule: {e}")
+    with connect() as conn:
+        c, schema, targets = import_targets(conn, cid, tables, schema)
+        updated = {k: v for k, v in updated.items() if list(k) in tables}
+        keys = {}
+        if updated:  # the source itself says which columns qualify and what its primary keys are
+            scanned, error = scan(c)
+            if error:
+                bad(f"Could not read the columns of {c['name']}: {error}")
+            scanned = {(t["schema"], t["name"]): t for t in scanned}
+            for (s, t), column in updated.items():
+                found = scanned.get((s, t))
+                if not found or column not in updated_choices(found):
+                    bad(f"{s}.{t} can't add only changed rows by {column}: that needs a primary key and a date or "
+                        "timestamp column")
+                keys[s, t] = [x["name"] for x in found["columns"] if x["key"]]
+        name = sync_name(c["name"], schema)
+        with conn.transaction():
+            p = conn.execute("SELECT id, kind FROM control.projects WHERE name = %s", [name]).fetchone()
+            if p and p["kind"] != "import":
+                raise HTTPException(409, f"A project named {name} exists and is not an import")
+            if p:
+                pid = p["id"]
+                conn.execute("UPDATE control.imports SET project_id = NULL WHERE project_id = %s", [pid])
+                conn.execute("DELETE FROM control.schedules WHERE project_id = %s", [pid])
+            else:
+                pid = conn.execute("INSERT INTO control.projects (name, kind, git_url, git_ref, target_schema) "
+                                   "VALUES (%s, 'import', '', '', %s) RETURNING id", [name, schema]).fetchone()["id"]
+                add_service_account(conn, user["username"], pid, name, "import")
+            for s, t, n in targets:
+                conn.execute(
+                    "INSERT INTO control.imports AS i (connector, source_schema, source_table, lake_schema, lake_table, "
+                    "imported_by, project_id, updated_column, key_columns) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (lake_schema, lake_table) DO UPDATE SET project_id = EXCLUDED.project_id, "
+                    "reload = i.reload OR i.updated_column IS DISTINCT FROM EXCLUDED.updated_column, "
+                    "updated_column = EXCLUDED.updated_column, key_columns = EXCLUDED.key_columns",
+                    [c["name"], s, t, schema, n, user["username"], pid, updated.get((s, t)), keys.get((s, t), [])])
+            conn.execute("INSERT INTO control.schedules (project_id, cron, next_run_at) VALUES (%s, %s, %s)",
+                         [pid, cron_expr, next_run])
+            audit(conn, user["username"], "connector.sync", c["name"], project=name, cron=cron_expr,
+                  tables=[f"{s}.{t}" + (f" by {updated[s, t]}" if (s, t) in updated else "") for s, t in tables])
+    return done(request, f"/projects/{pid}?tab=tables", id=pid, next_run_at=next_run)
 
 
 def not_mounted(name, tables):
@@ -402,6 +505,9 @@ def not_mounted(name, tables):
 @router.post("/connectors/{cid}/delete")
 def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
     with conn.transaction():
+        # Its imports go with it, so its syncs have nothing left to copy: stop their schedules.
+        conn.execute("DELETE FROM control.schedules WHERE project_id IN (SELECT i.project_id FROM control.imports i "
+                     "JOIN control.connectors c ON c.name = i.connector WHERE c.id = %s)", [cid])
         c = conn.execute("DELETE FROM control.connectors WHERE id = %s RETURNING name", [cid]).fetchone()
         if not c:
             raise HTTPException(404, "No such connector")

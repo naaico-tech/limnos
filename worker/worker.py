@@ -1,4 +1,5 @@
-"""dbt worker: claim queued runs from control.runs, run `dbt build` against the lake, record the outcome.
+"""Worker: claim queued runs from control.runs, run `dbt build` against the lake, record the outcome.
+A run of a project of kind import copies a source's tables into the lake instead (see import_tables.py).
 
 Any number of workers can run at once: a run is claimed with FOR UPDATE SKIP LOCKED, so each
 queued run goes to exactly one worker. A project has at most one run going, because two runs of
@@ -43,6 +44,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import psycopg
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pyarrow import fs
 
@@ -67,8 +69,9 @@ RETRY_PAUSES = [int(s) for s in os.environ.get("RETRY_PAUSES", "15,30,60").split
 # that went away mid-statement. Widen it if other transient errors show up in runs.
 UNREACHABLE = ("Vendor code: 14", "Failed to send message", "Invalid connection id")
 
-# The project kinds this worker runs; it claims runs of no other kind.
-KINDS = ["dbt"]
+# The project kinds this worker runs; it claims runs of no other kind. Sources are mounted by the Quack servers, so
+# imports need the gateway.
+KINDS = ["dbt"] if DIRECT else ["dbt", "import"]
 
 # Projects of this worker's kinds with a queued run and no live run going, oldest queued first. Runs
 # from before heartbeat_at existed count from their start.
@@ -100,7 +103,7 @@ WHERE p.id = r.project_id
   AND r.id = (SELECT id FROM control.runs WHERE project_id = %(project)s AND status = 'queued'
               ORDER BY queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
   AND NOT EXISTS (SELECT 1 FROM control.runs WHERE project_id = %(project)s AND status = 'running')
-RETURNING r.id, p.id, p.git_url, p.git_ref, p.target_schema
+RETURNING r.id, p.kind, p.id, p.git_url, p.git_ref, p.target_schema
 """
 # Also keeps the run's token alive: it lapses STALE after the worker stops beating, like the run.
 HEARTBEAT = """
@@ -131,11 +134,11 @@ ARTIFACTS = ("manifest.json", "run_results.json")  # what dbt writes to target/ 
 
 def setup(conn):
     """Wait until the control plane has created the queue tables, then record this worker and its versions.
-    It waits for control.projects.kind, the newest column it uses, so a worker that starts before the
+    It waits for control.imports.project_id, the newest column it uses, so a worker that starts before the
     control plane, or before an upgraded one, waits rather than failing."""
     waited = False
     while not conn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'control' "
-                           "AND table_name = 'projects' AND column_name = 'kind'").fetchone():
+                           "AND table_name = 'imports' AND column_name = 'project_id'").fetchone():
         if not waited:
             print("waiting for the control plane to create the queue tables", flush=True)
             waited = True
@@ -313,6 +316,49 @@ def execute(log, conn, tmp, run_id, token, project_id, git_url, git_ref, target_
     return ok, list(results.values()) or None
 
 
+IMPORTS = """
+SELECT id, connector, source_schema, source_table, lake_table, updated_column, key_columns, rows IS NOT NULL AS made, reload
+FROM control.imports WHERE project_id = %s ORDER BY source_schema, source_table
+"""
+# A failed copy keeps the last good row count and time, since the copy itself is still that one. reload is cleared
+# only by a run that saw it set.
+IMPORTED = """
+UPDATE control.imports SET error = %(error)s, rows = coalesce(%(rows)s, rows),
+    imported_at = CASE WHEN %(error)s::text IS NULL THEN now() ELSE imported_at END,
+    imported_by = CASE WHEN %(error)s::text IS NULL THEN %(by)s ELSE imported_by END,
+    reload = reload AND NOT (%(reload)s AND %(error)s::text IS NULL)
+WHERE id = %(id)s
+"""
+
+
+def execute_import(log, conn, tmp, run_id, token, project_id, _url, _ref, schema):
+    """Copy the project's source tables into the lake with import_tables.py, through the gateway with a run token, so
+    the gateway checks the service account's grants. Returns (ok, per-table results or None), as execute does."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        tables = cur.execute(IMPORTS, [project_id]).fetchall()
+    if not tables:
+        log.append("Nothing to copy: this import has no tables left. Its source was probably deleted.\n")
+        return False, None
+    if not (secret := run_token(conn, run_id, project_id, token)):
+        log.append("Refused: the project has no service account yet to run as through the gateway.\n")
+        return False, None
+    env = {**{k: v for k, v in os.environ.items() if k in GATEWAY_ENV}, "LIMNOS_TOKEN": secret}
+    job, out, results = Path(tmp, "job.json"), Path(tmp, "target", "run_results.json"), None
+    job.write_text(json.dumps({"connector": tables[0]["connector"], "schema": schema, "tables": tables}))
+    try:
+        script = Path(__file__).with_name("import_tables.py")
+        ok = sh(log, tmp, [sys.executable, str(script), str(job)], env, shown="import_tables.py") == 0
+    finally:  # also when the worker is stopping: what was copied is copied
+        if out.exists():
+            results = json.loads(out.read_text())["results"]
+            by = f"run {run_id}"
+            for t, r in zip(tables, results):
+                if r["status"] != "skipped":
+                    conn.execute(IMPORTED, {"id": t["id"], "rows": r["rows"], "reload": t["reload"], "by": by,
+                                            "error": r["message"] if r["status"] == "error" else None})
+    return ok, results
+
+
 def upload_artifacts(run_id, tmp, log):
     """Copy the run's dbt artifacts and its full log to s3://<lake bucket>/runs/<run_id>/.
     Returns (prefix, file names), or (None, None) if the upload failed, which is logged but fails nothing."""
@@ -362,14 +408,14 @@ def main():
         if row is None:
             time.sleep(POLL_SECONDS)
             continue
-        run_id, *project = row
+        run_id, kind, *project = row
         print(f"run {run_id}: started", flush=True)
         log, results, status = [], None, "failed"
         done, token = threading.Event(), {}  # token: the run token's id, once there is one
         threading.Thread(target=heartbeat, args=(run_id, done, token), daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                ok, results = execute(log, conn, tmp, run_id, token, *project)
+                ok, results = (execute_import if kind == "import" else execute)(log, conn, tmp, run_id, token, *project)
                 status = "success" if ok else "failed"
             except Exception:
                 log.append(traceback.format_exc())

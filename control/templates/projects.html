@@ -1,17 +1,17 @@
 {% extends "base.html" %}
-{% block title %}dbt projects{% endblock %}
+{% block title %}Projects{% endblock %}
 {% block main %}
 {% import "macros.html" as ui %}
-{{ ui.head('dbt projects', '/projects/new' if 'projects.manage' in me.perms, 'Add project') }}
-<p class="muted">Each project builds one lake schema from a Git repository, as its own service account. Open one for its runs,
-schedule, lineage, webhook and CI tokens.</p>
+{{ ui.head('Projects', '/projects/new' if 'projects.manage' in me.perms, 'Add project') }}
+<p class="muted">Each project fills one lake schema as its own service account: a dbt project from a Git repository, or an import
+from a source's tables, which you set up on the source's Tables page. Open one for its runs and schedule.</p>
 {% if projects %}
 <table data-table>
-  <thead><tr><th>Project</th><th data-dh-filter>Last run</th><th>Git repository</th><th>Branch</th><th data-dh-filter>Target schema</th><th>Webhook</th><th data-orderable="false"></th></tr></thead>
+  <thead><tr><th>Project</th><th data-dh-filter>Kind</th><th data-dh-filter>Last run</th><th>Git repository</th><th>Branch</th><th data-dh-filter>Target schema</th><th>Webhook</th><th data-orderable="false"></th></tr></thead>
   <tbody>{% for p in projects %}
-  <tr><td><a href="/projects/{{ p.id }}">{{ p.name }}</a></td>
+  <tr><td><a href="/projects/{{ p.id }}">{{ p.name }}</a></td><td>{{ p.kind }}</td>
     <td>{% if p.last_run %}<a class="badge {{ p.last_run.status }}" href="/runs/{{ p.last_run.id }}">{{ p.last_run.status }}</a>{% else %}<span class="muted">never run</span>{% endif %}</td>
-    <td><code>{{ p.git_url }}</code></td><td><code>{{ p.git_ref }}</code></td><td><code>{{ p.target_schema }}</code></td><td>{{ 'on' if p.webhook else 'off' }}</td>
+    <td>{% if p.git_url %}<code>{{ p.git_url }}</code>{% endif %}</td><td>{% if p.git_ref %}<code>{{ p.git_ref }}</code>{% endif %}</td><td><code>{{ p.target_schema }}</code></td><td>{{ 'on' if p.webhook else 'off' }}</td>
     <td>{% if 'runs.trigger' in me.perms %}<form method="post" action="/projects/{{ p.id }}/run"><button>Run now</button></form>{% endif %}</td></tr>
   {% endfor %}</tbody>
 </table>

@@ -11,7 +11,7 @@ KIND_IMAGES = $(foreach i,quack gateway gateway-smoke worker worker-smoke contro
 # The throwaway cluster gets its own kubeconfig, so your current kubectl context is untouched.
 kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test kind-shadow-test kind-autoscale-test kind-pgbouncer-test kind-external-test kind-down: export KUBECONFIG = $(HOME)/.kube/kind-$(KIND_CLUSTER)
 
-.PHONY: init up smoke drain-test worker-smoke control-smoke dbt-gateway-smoke dbt-distributed-test ca backup restore logs down kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test \
+.PHONY: init up smoke drain-test worker-smoke control-smoke import-smoke dbt-gateway-smoke dbt-distributed-test ca backup restore logs down kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test \
   kind-shadow-test kind-autoscale-test kind-pgbouncer-test kind-external-test kind-down exit-test kind-exit-test
 
 init: ## Write deploy/compose/.env with random secrets, keeping any values it already has
@@ -36,6 +36,12 @@ worker-smoke: ## Run the dbt worker smoke test with two workers
 
 control-smoke: ## Run the control plane's exit-test scenario over HTTP
 	$(COMPOSE) run --rm --build control-smoke
+
+import-smoke: ## Run a scheduled import of a real PostgreSQL source; restarts the Quack servers so they mount it
+	$(COMPOSE) run --rm --build --no-deps control-smoke python /import_test.py add
+	$(COMPOSE) restart quack quack-1
+	$(COMPOSE) up -d --wait quack quack-1 gateway
+	$(COMPOSE) run --rm --no-deps control-smoke python /import_test.py run
 
 dbt-gateway-smoke: ## Build the sample dbt project from outside the stack with dbt-limnos, through the edge and the gateway
 	$(COMPOSE) run --rm --build dbt-gateway-smoke

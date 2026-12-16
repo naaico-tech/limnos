@@ -49,7 +49,28 @@ The Tables page also lists each column's type, with the primary key in bold, and
 - A failure stops the import at that table. The tables before it stay imported, and the Tables page shows the error next to the table.
 - The copy's page in the Explorer says where it came from, how many rows it had and when, and the source's page links each imported table to its copy. Link to an import by its lake name or that page, not by its files: DuckLake replaces files as it compacts.
 
-The copy runs while the page waits, so import very large tables from a SQL client or a dbt model for now.
+The copy runs while the page waits, so put very large tables on a schedule instead.
+
+### On a schedule
+
+**Import on a schedule**, under the same table, copies the ticked tables by a cron expression (UTC). It needs the permission to manage projects too, since it makes a project, `import <source> into <schema>`, listed with the dbt projects: its page shows its tables, runs and schedule, and has **Run now** and **Run in full**. Save it again to change the schedule, the tables or how they are copied; the tables ticked then are the ones it copies.
+
+Its runs go through the gateway as the project's own service account, `import-project-<id>`, which starts without any role. Give it one with Run SQL, read on the source and write on the lake schema; until then its runs fail and say which is missing.
+
+Under **Each scheduled run**, choose for each table what a run does:
+
+- **Replace the copy** (the default) reads the whole table. New and dropped columns follow the source, and the run says what changed.
+- **Add rows changed by** a column you nominate reads only the rows whose column is past the newest value in the copy, and puts them in the place of their old versions by primary key. Only the rows it needs leave PostgreSQL, so index that column there. The table needs a primary key and a date or timestamp column.
+
+For the second, nominate a column that changes on **every** edit, such as `updated_at`. Limnos can't see anything else:
+
+- an edit that leaves the column alone is missed, which is why a name like `created_at` gets a warning, and so is a row where it is empty;
+- a row deleted in the source stays in the copy;
+- a change committed more than 10 minutes after its transaction began can be missed, since PostgreSQL's `now()` is when the transaction began. Each run reads the last 10 minutes again to cover shorter ones.
+
+**Run in full** copies every table of the project whole again, which puts all of those right. It is also how to go on after the source's columns change: adding rows can't change the copy's columns, so the run stops at that table and says so.
+
+A run copies its tables one after the other and stops at the first that fails; the ones after it are skipped. Workers with `DIRECT_ATTACH=true` don't see connectors, so they leave these runs to the others.
 
 ## When changes take effect
 

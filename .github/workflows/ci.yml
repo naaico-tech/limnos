@@ -1,5 +1,5 @@
 # Tests every pull request and every push to master: Python lint and the Helm chart, the gateway's Go tests and vet, then the Compose
-# stack from a clean checkout (`make up` writes .env) with its three smoke suites.
+# stack from a clean checkout (`make up` writes .env) with its smoke suites.
 name: CI
 
 on:
@@ -46,6 +46,8 @@ jobs:
       - run: pipx run ruff==0.15.12 check .
       - run: python3 control/check_templates.py
       - run: python3 -m unittest control/test_cron.py
+      - run: python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q duckdb==2.0.1 pytz
+      - run: /tmp/venv/bin/python -m unittest worker/test_import_tables.py
       - run: helm lint deploy/helm/limnos -f deploy/helm/limnos/values-trial.yaml
       - name: Render the chart with production and trial values
         run: |
@@ -67,6 +69,7 @@ jobs:
       - run: make drain-test
       - run: make worker-smoke
       - run: make control-smoke
+      - run: make import-smoke
 
       - name: Stack logs
         if: failure()

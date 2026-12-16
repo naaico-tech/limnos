@@ -28,7 +28,7 @@
          ('', [('/', 'Home', true)]),
          ('SQL', [('/queries', 'Queries', 'sql.run' in me.perms), ('/connect', 'Connect a client', 'sql.run' in me.perms)]),
          ('Data', [('/data', 'Explorer', true)]),
-         ('Pipelines', [('/projects', 'dbt projects', true), ('/runs', 'Runs', true)]),
+         ('Pipelines', [('/projects', 'Projects', true), ('/runs', 'Runs', true)]),
          ('Compute', [('/workers', 'Workers', true)]),
          ('Admin', [('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms),
                     ('/tokens', 'Tokens', 'sql.run' in me.perms or 'users.manage' in me.perms),

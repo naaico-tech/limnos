@@ -54,6 +54,11 @@ def sign_in():
 
 
 def add():
+    for c in call("/connectors")[1]["connectors"]:  # what a run that was cut off left behind
+        if c["name"] == NAME:
+            call(f"/connectors/{c['id']}/delete", {})
+    _, body = call("/queries", {"sql": f"DROP SCHEMA IF EXISTS lake.{LAKE} CASCADE"})
+    check("no copies are left from an earlier run", not body.get("error"), body)
     source(f"DROP DATABASE IF EXISTS {NAME} WITH (FORCE)", "ducklake")
     source(f"DROP ROLE IF EXISTS {NAME}_reader", "ducklake")
     source(f"CREATE DATABASE {NAME}", "ducklake")

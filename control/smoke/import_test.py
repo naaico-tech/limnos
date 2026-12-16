@@ -168,4 +168,5 @@ def run():
 
 sign_in()
 {"add": add, "run": run}[sys.argv[1]]()
+call("/logout", {})  # control-smoke checks that admin has no Queries page session left over
 sys.exit(f"{failures} check(s) failed" if failures else 0)

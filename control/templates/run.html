@@ -14,19 +14,20 @@
 {% if run.status == 'failed' and 'runs.trigger' in me.perms %}
 <form method="post" action="/runs/{{ run.id }}/retry"><button>Retry</button></form>
 {% endif %}
+{% set importing = run.kind == 'import' %}
 {% set broken = (run.results or []) | selectattr('status', 'in', ['error', 'fail']) | list %}
 {% if broken %}
 <div class="error" role="alert">
-  <p><strong class="failed">{{ broken | length }} of {{ run.results | length }} models and tests failed.</strong>{% if run.visible %} <a href="#log">Read the log</a>.{% endif %}</p>
+  <p><strong class="failed">{{ broken | length }} of {{ run.results | length }} {{ 'tables' if importing else 'models and tests' }} failed.</strong>{% if run.visible %} <a href="#log">Read the log</a>.{% endif %}</p>
   {% for r in broken %}<p><code>{{ r.unique_id }}</code></p>{% if r.message %}<pre>{{ r.message }}</pre>{% endif %}{% endfor %}
 </div>
 {% elif run.status == 'failed' %}
-<p class="error" role="alert">The run failed before dbt reported any results{% if run.visible %}: <a href="#log">read the log</a>{% endif %}.</p>
+<p class="error" role="alert">The run failed before {{ 'it copied any table' if importing else 'dbt reported any results' }}{% if run.visible %}: <a href="#log">read the log</a>{% endif %}.</p>
 {% endif %}
 {% if timeline %}
 <h2>Timeline</h2>
-<p class="muted">{{ timeline.nodes | length }} nodes over {{ '%.1f' % timeline.seconds }} seconds, by when each started. A bar is the time dbt
-  spent running the node; gaps are dbt waiting for a free thread or for the nodes before it.</p>
+<p class="muted">{{ timeline.nodes | length }} {{ 'tables' if importing else 'nodes' }} over {{ '%.1f' % timeline.seconds }} seconds, by when each started.
+  {%- if not importing %} A bar is the time dbt spent running the node; gaps are dbt waiting for a free thread or for the nodes before it.{% endif %}</p>
 <div class="timeline" role="list">
   {% for n in timeline.nodes %}
   <div role="listitem" class="tl-row" data-status="{{ n.status }}" data-kind="{{ n.unique_id.split(".")[0] }}">
@@ -47,9 +48,9 @@
 <p class="muted">The lineage couldn't be drawn from this run's manifest.json: {{ lineage_error }}</p>
 {% endif %}
 {% if run.results %}
-<h2>Models and tests</h2>
+<h2>{{ 'Tables' if importing else 'Models and tests' }}</h2>
 <table>
-  <tr><th>Node</th><th>Status</th><th>Seconds</th><th>Message</th></tr>
+  <tr><th>{{ 'Table' if importing else 'Node' }}</th><th>Status</th><th>Seconds</th><th>Message</th></tr>
   {% for r in run.results %}
   <tr><td>{{ r.unique_id }}</td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td><td>{{ '%.2f' % r.execution_time if r.execution_time is not none else '' }}</td><td>{{ r.message or '' }}</td></tr>
   {% endfor %}

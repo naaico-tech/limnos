@@ -1,5 +1,5 @@
-"""dbt projects: their pages, webhooks, schedules and project tokens, and the runs the workers make of them,
-with each run's log, artifacts, lineage and timeline."""
+"""Projects, dbt ones and scheduled imports: their pages, webhooks, schedules and project tokens, and the runs
+the workers make of them, with each run's log, artifacts, lineage and timeline."""
 import hashlib
 import hmac
 import json
@@ -31,9 +31,9 @@ def safe_url(url):
     return parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]).geturl() if "@" in parts.netloc else url
 
 
-def add_service_account(conn, actor, pid, project):
+def add_service_account(conn, actor, pid, project, kind="dbt"):
     """Create project pid's service account: a user that can't sign in or hold tokens, and has no roles yet."""
-    name = f"dbt-project-{pid}"
+    name = f"{kind}-project-{pid}"
     uid = conn.execute("INSERT INTO control.users (username, password_hash, must_change_password, kind) "
                        "VALUES (%s, '!', false, 'service') RETURNING id", [name]).fetchone()["id"]
     conn.execute("UPDATE control.projects SET service_user_id = %s WHERE id = %s", [uid, pid])
@@ -98,7 +98,7 @@ def run_matrix(runs):
             "rows": [{"uid": uid, "name": uid.split(".")[-1], "kind": uid.split(".")[0], "cells": rows[uid]} for uid in order]}
 
 
-PROJECT_TABS = ("runs", "schedule", "lineage", "settings", "tokens")
+PROJECT_TABS = ("runs", "tables", "schedule", "lineage", "settings", "tokens")
 
 
 @router.get("/projects/{pid:int}")
@@ -122,6 +122,10 @@ def project_page(request, conn, user, pid, tab="runs", webhook=None, new_token=N
         data["matrix"] = run_matrix(conn.execute(
             "SELECT id, status, results FROM control.runs WHERE project_id = %s AND results IS NOT NULL "
             "ORDER BY id DESC LIMIT %s", [pid, MATRIX_RUNS]).fetchall())
+    elif tab == "tables":  # what an import copies
+        data["imports"] = conn.execute("SELECT connector, source_schema, source_table, lake_table, updated_column, rows, "
+                                       "error, imported_at, reload FROM control.imports WHERE project_id = %s "
+                                       "ORDER BY source_schema, source_table", [pid]).fetchall()
     elif tab == "schedule":
         data["schedules"] = conn.execute("SELECT id, cron, next_run_at FROM control.schedules WHERE project_id = %s "
                                          "ORDER BY id", [pid]).fetchall()
@@ -165,13 +169,17 @@ def create_project(request: Request, conn: DB, name: Annotated[str, Form()], git
 
 
 @router.post("/projects/{pid}/run")
-def run_now(request: Request, conn: DB, pid: int, user=need("runs.trigger", token=True)):
+def run_now(request: Request, conn: DB, pid: int, full: Annotated[bool, Form()] = False,
+            user=need("runs.trigger", token=True)):
+    """Queue a run. full makes an import copy each of its tables whole again, rather than only changed rows."""
     own_project(user, pid)
     p = project_or_404(conn, pid)
     with conn.transaction():
+        if full:
+            conn.execute("UPDATE control.imports SET reload = true WHERE project_id = %s", [pid])
         rid = conn.execute("INSERT INTO control.runs (project_id, requested_by) VALUES (%s, %s) RETURNING id",
                            [pid, user["username"]]).fetchone()["id"]
-        audit(conn, user["username"], "run.queue", p["name"], run=rid)
+        audit(conn, user["username"], "run.queue", p["name"], run=rid, **({"full": True} if full else {}))
     return done(request, f"/runs/{rid}", id=rid)
 
 
@@ -291,7 +299,7 @@ def create_project_token(request: Request, conn: DB, pid: int, name: Annotated[s
 # ---------- runs ----------
 
 RUNS = ("SELECT r.id, r.status, r.queued_at, r.started_at, r.finished_at, r.worker, r.requested_by, r.retry_of, "
-        "       p.id AS project_id, p.name AS project FROM control.runs r JOIN control.projects p ON p.id = r.project_id ")
+        "       p.id AS project_id, p.name AS project, p.kind FROM control.runs r JOIN control.projects p ON p.id = r.project_id ")
 
 
 @router.get("/runs")

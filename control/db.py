@@ -213,6 +213,14 @@ CREATE TABLE IF NOT EXISTS control.imports (
     imported_at   timestamptz NOT NULL DEFAULT now(),
     UNIQUE (lake_schema, lake_table)
 );
+-- A scheduled sync is a project of kind import, and these say how its runs copy each table. updated_column is the
+-- source column the user nominated as its last-updated one: a run then reads only rows changed since the copy's newest
+-- value and merges them in by key_columns, the primary key; NULL replaces the copy. reload: copy it whole next time.
+ALTER TABLE control.imports
+    ADD COLUMN IF NOT EXISTS updated_column text,
+    ADD COLUMN IF NOT EXISTS key_columns    text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS reload         boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS project_id     bigint REFERENCES control.projects (id);  -- NULL: imported by hand only
 CREATE TABLE IF NOT EXISTS control.saved_queries (  -- the Queries page's saved statements, each user's own
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id    bigint NOT NULL REFERENCES control.users (id) ON DELETE CASCADE,

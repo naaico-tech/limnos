@@ -102,9 +102,11 @@ Run the checks that cover what you changed. The `make` targets run in containers
 | `make smoke` | Quack server lockdown, and queries, writes, prepared statements and queueing through the edge | `make up` | yes |
 | `make worker-smoke` | dbt worker runs, failures, run ordering and shutdown, with two workers | `make up` | yes |
 | `make control-smoke` | Admin panel and API, CI tokens, roles, and per-user access through the gateway | `make up` | yes |
+| `make import-smoke` | A scheduled import of a real PostgreSQL source; restarts the Quack servers | `make up` | yes |
 | `go test -tags duckdb_arrow ./...` (in `gateway/`) | Gateway unit tests, including the grant checks against real DuckDB plans | Go | yes |
 | `ruff check .` | Python lint | ruff | yes |
 | `python3 -m unittest control/test_cron.py` | The cron parser's tests | Python 3.11+ | yes, in the lint job and the control image build |
+| `python3 -m unittest worker/test_import_tables.py` | How a scheduled import copies tables | Python 3.11+ with `pip install duckdb==2.0.1 pytz` | yes, in the lint job |
 | `helm lint deploy/helm/limnos` | Chart lint; CI also renders it with production and trial values | helm | yes |
 | `make dbt-gateway-smoke` | The `dbt-limnos` adapter building the sample project from outside the stack | `make up` | no |
 | `make dbt-distributed-test` | One dbt run spread over two Quack servers, including a server killed mid-run | `make up` | no |

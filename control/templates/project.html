@@ -4,25 +4,28 @@
 {% import "macros.html" as ui %}
 {% set p = project %}
 {% set base = '/projects/' ~ p.id %}
-<nav class="crumbs" aria-label="Breadcrumb"><a href="/projects">dbt projects</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ p.name }}</span></nav>
+{% set importing = p.kind == 'import' %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/projects">Projects</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ p.name }}</span></nav>
 <div class="page-head"><h1>{{ p.name }}
   {% if p.last_run %}<a class="badge {{ p.last_run.status }}" href="/runs/{{ p.last_run.id }}">last run {{ p.last_run.status }}</a>{% endif %}</h1>
-  {% if 'runs.trigger' in me.perms %}<form method="post" action="{{ base }}/run"><button class="primary">Run now</button></form>{% endif %}</div>
-<p class="muted"><code>{{ p.git_url }}</code> at <code>{{ p.git_ref }}</code>, building the lake schema
+  {% if 'runs.trigger' in me.perms %}<form method="post" action="{{ base }}/run"><button class="primary">Run now</button></form>
+  {% if importing %}<form method="post" action="{{ base }}/run"><input type="hidden" name="full" value="true"><button data-confirm="Copy every table of {{ p.name }} whole again? It reads all their rows from the source.">Run in full</button></form>{% endif %}{% endif %}</div>
+<p class="muted">{% if importing %}Copies a source's tables into{% else %}<code>{{ p.git_url }}</code> at <code>{{ p.git_ref }}</code>, building{% endif %} the lake schema
   <a href="/data/lake"><code>{{ p.target_schema }}</code></a> as {{ p.service_account }}.
   {% if 'audit.view' in me.perms %}<a href="/audit?target={{ p.name | urlencode }}">Its audit log</a>.{% endif %}</p>
-{% set items = [('runs', base, 'Runs'), ('schedule', base ~ '?tab=schedule', 'Schedule'), ('lineage', base ~ '?tab=lineage', 'Lineage'),
+{% set items = [('runs', base, 'Runs'), ('tables', base ~ '?tab=tables', 'Tables'), ('schedule', base ~ '?tab=schedule', 'Schedule')] if importing else
+               [('runs', base, 'Runs'), ('schedule', base ~ '?tab=schedule', 'Schedule'), ('lineage', base ~ '?tab=lineage', 'Lineage'),
                 ('settings', base ~ '?tab=settings', 'Settings and webhook')] %}
 {% if 'users.manage' in me.perms %}{% set items = items + [('tokens', base ~ '?tab=tokens', 'CI tokens')] %}{% endif %}
 {{ ui.tabs(items, tab) }}
 
 {% if tab == 'runs' %}
 {% if matrix.rows %}
-<h2>The last {{ matrix.runs | length }} runs, by model and test</h2>
+<h2>The last {{ matrix.runs | length }} runs, by {{ 'table' if importing else 'model and test' }}</h2>
 <p class="muted">Oldest on the left. A row with red in it fails now and then; grey means skipped, and a blank that the run
   didn't have it. Each square opens its run.</p>
 <div class="scroll"><table class="matrix">
-  <thead><tr><th scope="col">Model or test</th>{% for r in matrix.runs %}<th scope="col"><a href="/runs/{{ r.id }}" class="{{ r.status }}">#{{ r.id }}</a></th>{% endfor %}</tr></thead>
+  <thead><tr><th scope="col">{{ 'Table' if importing else 'Model or test' }}</th>{% for r in matrix.runs %}<th scope="col"><a href="/runs/{{ r.id }}" class="{{ r.status }}">#{{ r.id }}</a></th>{% endfor %}</tr></thead>
   <tbody>{% for row in matrix.rows %}
   <tr><th scope="row" title="{{ row.uid }}"><code>{{ row.name }}</code> <span class="muted">{{ row.kind }}</span></th>
     {% for c in row.cells %}{% set r = matrix.runs[loop.index0] %}
@@ -42,8 +45,26 @@
   {% endfor %}</tbody>
 </table>
 {% else %}
-<p class="muted">No runs yet.{% if 'runs.trigger' in me.perms %} Run now builds the project from its Git repository.{% endif %}</p>
+<p class="muted">No runs yet.{% if 'runs.trigger' in me.perms %} {{ 'Run now copies the tables.' if importing else 'Run now builds the project from its Git repository.' }}{% endif %}</p>
 {% endif %}
+
+{% elif tab == 'tables' %}
+{% if imports %}
+<p class="muted">Runs go through the coordinator as {% if 'users.manage' in me.perms and p.service_user_id %}<a href="/users/{{ p.service_user_id }}">{{ p.service_account }}</a>{% else %}{{ p.service_account }}{% endif %},
+  which needs a role with Run SQL, read on the source <code>{{ imports[0].connector }}</code> and write on the lake schema <code>{{ p.target_schema }}</code>.
+  Change the tables and their last-updated columns on the source's Tables page, under <a href="/connectors">Connectors</a>.</p>
+<table data-table>
+  <thead><tr><th>Source table</th><th>In lake</th><th>Each run</th><th>Rows</th><th>Last copied (UTC)</th><th>Last error</th></tr></thead>
+  <tbody>{% for i in imports %}
+  <tr><td><code>{{ i.connector }}.{{ i.source_schema }}.{{ i.source_table }}</code></td>
+    <td>{% if i.rows is not none %}<a href="/data/lake/{{ p.target_schema | urlencode }}/{{ i.lake_table | urlencode }}"><code>{{ i.lake_table }}</code></a>{% else %}<code>{{ i.lake_table }}</code>{% endif %}</td>
+    <td>{% if i.updated_column %}adds rows changed by <code>{{ i.updated_column }}</code>{% if i.reload %}, next time in full{% endif %}{% else %}replaces the copy{% endif %}</td>
+    <td class="num">{{ '{:,}'.format(i.rows) if i.rows is not none else '' }}</td>
+    <td>{% if i.rows is not none %}<time>{{ i.imported_at.strftime('%Y-%m-%d %H:%M') }}</time>{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td>{{ i.error or '' }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">No tables: {{ 'its source was deleted.' if importing else 'only an import has them.' }}</p>{% endif %}
 
 {% elif tab == 'schedule' %}
 <p class="muted">Cron expressions in UTC: minute hour day month weekday. Each queues a run when it comes round.</p>
@@ -55,7 +76,7 @@
     <td>{% if 'projects.manage' in me.perms %}<form method="post" action="/schedules/{{ s.id }}/delete"><button data-confirm="Delete the schedule {{ s.cron }} of {{ p.name }}? It stops queueing runs.">Delete</button></form>{% endif %}</td></tr>
   {% endfor %}</tbody>
 </table>
-{% else %}<p class="muted">No schedules: the project runs only when started by hand or by a webhook.</p>{% endif %}
+{% else %}<p class="muted">No schedules: the project runs only when started by hand{{ '' if importing else ' or by a webhook' }}.</p>{% endif %}
 {% if 'projects.manage' in me.perms %}
 <form method="post" action="/schedules" class="filters">
   <input type="hidden" name="project_id" value="{{ p.id }}">

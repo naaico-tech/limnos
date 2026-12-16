@@ -59,6 +59,14 @@ Then the [access checks](security.md):
 
 The plan checks themselves are unit-tested in `gateway/access_test.go` against real plans from an embedded DuckDB.
 
+### Scheduled imports (`make import-smoke`)
+
+```bash
+make import-smoke
+```
+
+It makes a throwaway PostgreSQL database beside the catalog, adds it as a source, and restarts the Quack servers so they mount it. Then it [imports it on a schedule](connectors.md#on-a-schedule) and checks that runs copy the tables, add only changed rows, stop at a table whose column was dropped, and go on after a run in full, and that the schedule starts a run by itself. It removes the source, its copies and the database at the end.
+
 ### dbt through the gateway
 
 ```bash

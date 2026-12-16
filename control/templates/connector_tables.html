@@ -20,7 +20,7 @@ connector a schema.</p>{% endif %}
   </fieldset>
   <table data-table>
     <thead><tr><th data-orderable="false"><input type="checkbox" id="every" aria-label="Tick every table shown"></th>
-      <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns (key in bold)</th><th>In lake</th></tr></thead>
+      <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns (key in bold)</th><th>In lake</th><th data-orderable="false">Each scheduled run</th></tr></thead>
     <tbody>
     {% for t in tables %}
     <tr><td><input type="checkbox" name="table" value="{{ t.key }}"{% if t.picked %} checked{% endif %} aria-label="Mount {{ t.schema }}.{{ t.name }}"></td>
@@ -30,7 +30,12 @@ connector a schema.</p>{% endif %}
           <span class="muted">{{ c.type }}</span>{{ ', ' if not loop.last }}{% endfor %}{% if t.columns and t.columns|length > 8 %}<span class="muted">, {{ t.columns|length - 8 }} more</span>{% endif %}</td>
         <td>{% set i = t.imported %}{% if i and i.rows is not none %}<a href="/data/lake/{{ i.lake_schema | urlencode }}/{{ i.lake_table | urlencode }}"><code>{{ i.lake_schema }}.{{ i.lake_table }}</code></a>
           <span class="muted">{{ '{:,}'.format(i.rows) }} rows, <time>{{ i.imported_at.strftime('%Y-%m-%d %H:%M') }}</time></span>{% endif %}
-          {% if i and i.error %}<span class="error">Last import failed: {{ i.error }}</span>{% endif %}</td></tr>
+          {% if i and i.project_id %}<a href="/projects/{{ i.project_id }}?tab=tables">scheduled</a>{% endif %}
+          {% if i and i.error %}<span class="error">Last import failed: {{ i.error }}</span>{% endif %}</td>
+        <td>{% if t.updated_choices %}<select name="updated" aria-label="What each scheduled run does to {{ t.schema }}.{{ t.name }}">
+          <option value="">replaces the copy</option>
+          {% for c in t.updated_choices %}<option value="{{ c.value }}"{% if i and i.updated_column == c.name %} selected{% endif %}>adds rows changed by {{ c.name }}{% if c.creation %} (a creation time? edits would be missed){% endif %}</option>
+          {% endfor %}</select>{% else %}<span class="muted">replaces the copy</span>{% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>
@@ -44,6 +49,15 @@ connector a schema.</p>{% endif %}
     <label for="lake-schema">Lake schema</label>
     <input type="text" id="lake-schema" name="schema" value="{{ lake_schema }}" pattern="[a-z_][a-z0-9_]{0,62}" spellcheck="false" autocomplete="off">
     <button formaction="/connectors/{{ connector.id }}/import">Import ticked tables</button>
+    {% if 'projects.manage' in me.perms %}
+    <p class="muted">Or copy them on a schedule, as a project of its own that replaces each copy, or adds only the rows changed since its last
+    run. For that, pick the table's last-updated column under Each scheduled run: one that changes on <strong>every</strong> edit, since Limnos
+    reads only rows past the newest value it has. Rows deleted in the source stay in such a copy until a run in full. A table without a primary
+    key, or without a date or timestamp column, can only be replaced. {% if cron %}Saving again replaces the schedule and the tables it copies.{% endif %}</p>
+    <label for="cron">Cron, in UTC: minute hour day month weekday</label>
+    <input type="text" id="cron" name="cron" value="{{ cron or '0 2 * * *' }}" spellcheck="false" autocomplete="off">
+    <button formaction="/connectors/{{ connector.id }}/sync">{{ 'Update the schedule' if cron else 'Import on a schedule' }}</button>
+    {% endif %}
   </fieldset>
 </form>
 {% endif %}

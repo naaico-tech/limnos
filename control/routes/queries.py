@@ -176,7 +176,8 @@ def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str
            "lineage_error": None, "imported": None}
     if catalog == "lake" and readable:
         out["imported"] = conn.execute(
-            "SELECT connector, source_schema, source_table, rows, error, imported_by, imported_at FROM control.imports "
+            "SELECT connector, source_schema, source_table, rows, error, imported_by, imported_at, updated_column, project_id "
+            "FROM control.imports "
             "WHERE lake_schema = %s AND lower(lake_table) = lower(%s)", [schema, table]).fetchone()
     if catalog == "lake" and kind == "table":
         try:

@@ -268,6 +268,7 @@ services:
       SSO_URL: http://control-sso:8080
       OIDC_MOCK: http://oidc-mock:9999
       GATEWAY_PG_DSN: dbname=ducklake host=postgres user=limnos_gateway password=${GATEWAY_PG_PASSWORD}
+      SOURCE_ADMIN_DSN: host=postgres user=${PG_USER} password=${PG_PASSWORD} # import_test.py makes a source database
     volumes:
       - ../../examples:/examples:ro
       - tls:/tls:ro

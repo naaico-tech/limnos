@@ -1,4 +1,4 @@
-# dbt worker: claims queued runs from PostgreSQL and runs dbt, through the gateway with dbt-limnos
+# Worker: claims queued runs from PostgreSQL and runs dbt or a source import, through the gateway with dbt-limnos
 # (named build context `adapter`: the repo's dbt-limnos/) or, with DIRECT_ATTACH, against the lake.
 # dbt-core + dbt-duckdb on the same DuckDB as the Quack servers (dbt-oss pins an older
 # DuckDB whose DuckLake extension cannot open this lake's catalog).
@@ -19,5 +19,5 @@ RUN python -c "import duckdb; duckdb.connect().execute('INSTALL ducklake; INSTAL
 ENV DBT_SEND_ANONYMOUS_USAGE_STATS=false \
     DBT_PROFILES_DIR=/app
 WORKDIR /app
-COPY --chown=worker profiles.yml worker.py smoke_test.py ./
+COPY --chown=worker profiles.yml worker.py import_tables.py smoke_test.py ./
 CMD ["python", "worker.py"]

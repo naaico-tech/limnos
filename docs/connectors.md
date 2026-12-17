@@ -41,15 +41,27 @@ There's no scanning the network for databases, on purpose: a connector names one
 
 ## Importing into the lake
 
+From a PostgreSQL database to a table in the lake:
+
+1. In PostgreSQL, make a login that can only read: `CREATE ROLE limnos_reader LOGIN PASSWORD '…'`, then `GRANT USAGE ON SCHEMA public` and `GRANT SELECT ON ALL TABLES IN SCHEMA public` to it.
+2. On **Connectors**, add a PostgreSQL connector with the role *source* and that login. Its name, say `pos`, is what you type in SQL: `pos.public.orders`.
+3. Restart the Quack servers, which mount a new source only as they start (Compose: `docker compose restart quack quack-1` in `deploy/compose`).
+4. Unless you are a platform admin, whom grants don't limit: have one of your roles given, on **Roles**, *Run SQL*, the source (**Let it read the source**), and *read and write* on the schema `src_pos`.
+5. Back on **Connectors**, open the source's Tables page, tick the tables and **Save**.
+6. Press **Import ticked tables**. The copies are `lake.src_pos.orders` and so on, and the In lake column links to them.
+
+To keep the copies up to date, [import on a schedule](#on-a-schedule) instead of step 6.
+
 The Tables page also lists each column's type, with the primary key in bold, and can copy the ticked tables into the lake. **Import ticked tables** copies them into one lake schema, `src_<source>` unless you name another. Every source then keeps its files in a folder of its own, `s3://<bucket>/data/src_<source>/<table>/`, since DuckLake stores each schema and table under the lake's data path. A table outside the source's `public` schema is named `<schema>_<table>`.
 
 - Each table is copied by one `CREATE OR REPLACE TABLE lake.src_pos.orders AS SELECT * FROM pos.public.orders`, sent through the gateway as you. Your grants apply, so you need write on the lake schema, and the statements show in the query history.
 - Tables must be mounted first: tick them and Save. Until the Quack servers serve them, the import is refused and says why: within 30 seconds of saving, or not until a restart for a source added since they started.
 - Importing again replaces each copy. An import never replaces a lake table it didn't make; pick another lake schema for that one.
-- A failure stops the import at that table. The tables before it stay imported, and the Tables page shows the error next to the table.
+- A failure stops the import at that table. The tables before it stay imported, and the Tables page shows the error next to the table. Home lists it under **Needs attention**, for those who manage connectors, until the table is imported again; a scheduled import that failed is listed there as a failed run.
+- A view is copied as a table: its rows at that moment, not its definition.
 - The copy's page in the Explorer says where it came from, how many rows it had and when, and the source's page links each imported table to its copy. Link to an import by its lake name or that page, not by its files: DuckLake replaces files as it compacts.
 
-The copy runs while the page waits, so put very large tables on a schedule instead.
+The copy runs while the page waits, and keeps one of the gateway's query slots busy. The page warns when the ticked tables hold a million rows or more: put those on a schedule instead. It goes by PostgreSQL's own estimates, so it can't warn about views, partitioned tables, or tables PostgreSQL has never analyzed.
 
 ### On a schedule
 

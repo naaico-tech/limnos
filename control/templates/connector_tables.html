@@ -23,7 +23,7 @@ connector a schema.</p>{% endif %}
       <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns (key in bold)</th><th>In lake</th><th data-orderable="false">Each scheduled run</th></tr></thead>
     <tbody>
     {% for t in tables %}
-    <tr><td><input type="checkbox" name="table" value="{{ t.key }}"{% if t.picked %} checked{% endif %} aria-label="Mount {{ t.schema }}.{{ t.name }}"></td>
+    <tr><td><input type="checkbox" name="table" value="{{ t.key }}"{% if t.picked %} checked{% endif %} data-rows="{{ t.rows or 0 }}" aria-label="Mount {{ t.schema }}.{{ t.name }}"></td>
         <td>{{ t.schema }}</td><td>{{ t.name }}</td><td>{{ t.kind }}</td>
         <td class="num">{{ '{:,}'.format(t.rows) if t.rows is not none else '' }}</td>
         <td>{% for c in (t.columns or [])[:8] %}{% if c.key %}<strong><code>{{ c.name }}</code></strong>{% else %}<code>{{ c.name }}</code>{% endif %}
@@ -48,6 +48,8 @@ connector a schema.</p>{% endif %}
     Tables must be mounted first: tick them and Save. Its files go under that schema's own folder in the lake's bucket.</p>
     <label for="lake-schema">Lake schema</label>
     <input type="text" id="lake-schema" name="schema" value="{{ lake_schema }}" pattern="[a-z_][a-z0-9_]{0,62}" spellcheck="false" autocomplete="off">
+    <p class="warning" role="status" id="big" data-from="{{ big_rows }}" hidden>The ticked tables hold about <strong></strong> rows. Imported by hand, this page waits
+    for the whole copy, which keeps a query slot busy. {{ 'Import them on a schedule instead, at a quiet hour.' if 'projects.manage' in me.perms else 'Ask someone who manages projects to import them on a schedule instead.' }}</p>
     <button formaction="/connectors/{{ connector.id }}/import">Import ticked tables</button>
     {% if 'projects.manage' in me.perms %}
     <p class="muted">Or copy them on a schedule, as a project of its own that replaces each copy, or adds only the rows changed since its last
@@ -65,8 +67,15 @@ connector a schema.</p>{% endif %}
 {% block scripts %}
 <script>
   // Ticking a table means mounting only the ticked ones.
-  const picked = () => { document.querySelector('input[name=mode][value=picked]').checked = true; };
-  document.querySelectorAll('input[name=table]').forEach(b => b.addEventListener('change', picked));
+  const picked = () => { document.querySelector('input[name=mode][value=picked]').checked = true; size(); };
+  const boxes = [...document.querySelectorAll('input[name=table]')], big = document.getElementById('big');
+  const size = () => {
+    const rows = boxes.reduce((n, b) => n + (b.checked ? +b.dataset.rows : 0), 0);
+    big.hidden = rows < +big.dataset.from;
+    big.querySelector('strong').textContent = rows.toLocaleString('en');
+  };
+  boxes.forEach(b => b.addEventListener('change', picked));
+  if (big) size();
   document.getElementById('every')?.addEventListener('change', e => {
     document.querySelectorAll('input[name=table]').forEach(b => { b.checked = e.target.checked; });
     picked();

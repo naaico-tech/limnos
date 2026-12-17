@@ -217,6 +217,7 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
 ORDER BY 1, 2 LIMIT %(limit)s
 """
 BROWSE_LIMIT = 5000
+BIG_ROWS = 1_000_000  # an import by hand of at least this many rows, by PostgreSQL's estimate, gets a warning
 
 
 def browse_source(c, secret):
@@ -278,7 +279,7 @@ def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors
     gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
     return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
                 tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
-                error=error, lake_schema="src_" + c["name"], cron=schedule and schedule["cron"])
+                error=error, lake_schema="src_" + c["name"], cron=schedule and schedule["cron"], big_rows=BIG_ROWS)
 
 
 @router.post("/connectors/{cid}/tables")
@@ -456,7 +457,7 @@ def save_sync(request, cid, tables, schema, updated, cron_expr, user):
                 raise HTTPException(409, f"A project named {name} exists and is not an import")
             if p:
                 pid = p["id"]
-                conn.execute("UPDATE control.imports SET project_id = NULL WHERE project_id = %s", [pid])
+                conn.execute("UPDATE control.imports SET project_id = NULL, error = NULL WHERE project_id = %s", [pid])
                 conn.execute("DELETE FROM control.schedules WHERE project_id = %s", [pid])
             else:
                 pid = conn.execute("INSERT INTO control.projects (name, kind, git_url, git_ref, target_schema) "

@@ -27,7 +27,7 @@
     <svg class="spark" viewBox="0 0 100 20" preserveAspectRatio="none" role="img"
          aria-label="Queries per hour over the last 24 hours, at most {{ queries_by_hour | max }} in an hour"><polyline points="
       {%- for n in queries_by_hour %}{{ '%.1f' % (loop.index0 * 100 / 23) }},{{ '%.1f' % (19 - n * 18 / top) }} {% endfor %}"/></svg></a></li>
-  <li><a href="/runs"><strong>{{ runs.running }} · {{ runs.queued }}</strong> dbt runs running · queued</a></li>
+  <li><a href="/runs"><strong>{{ runs.running }} · {{ runs.queued }}</strong> runs running · queued</a></li>
   <li{% if failed_day %} data-alert="bad"{% endif %}><a href="/runs?status=failed"><strong>{{ failed_day }}</strong> runs failed in the last 24 hours</a></li>
 </ul>
 {% if quack.ok %}<p class="muted">SQL answered through the coordinator in {{ quack.ms }} ms · DuckDB {{ quack.version }}</p>{% endif %}
@@ -35,7 +35,7 @@
 <div class="home-panels">
 <section aria-labelledby="attention">
 <h2 id="attention">Needs attention</h2>
-{% if failed_latest or attention.sources or attention.tokens %}
+{% if failed_latest or attention.sources or attention.imports or attention.tokens %}
 <ul class="list">
   {% for r in failed_latest %}
   <li><span><span class="badge failed">failed</span> {{ r.project }}: latest run <a href="/runs/{{ r.id }}">#{{ r.id }}</a></span>
@@ -44,13 +44,16 @@
   {% for s in attention.sources %}
   <li><span><span class="badge warn">warning</span> connector <a href="/connectors/{{ s.id }}/tables">{{ s.name }}</a>: {{ s.check_error | truncate(120) }}</span></li>
   {% endfor %}
+  {% for i in attention.imports %}
+  <li><span><span class="badge failed">failed</span> import of <a href="/connectors/{{ i.connector_id }}/tables">{{ i.connector }}.{{ i.source_schema }}.{{ i.source_table }}</a>: {{ i.error | truncate(120) }}</span></li>
+  {% endfor %}
   {% for t in attention.tokens %}
   <li><span><span class="badge warn">warning</span> your token “{{ t.name }}” expires <time>{{ t.expires_at.strftime('%Y-%m-%d %H:%M') }}</time></span>
     <a href="/tokens/new">Make a new one</a></li>
   {% endfor %}
 </ul>
 {% else %}
-<p class="muted">Nothing needs attention: every project's latest run passed{% if 'connectors.manage' in me.perms %}, every connector could be browsed{% endif %}, and none of your tokens expires this week.</p>
+<p class="muted">Nothing needs attention: every project's latest run passed{% if 'connectors.manage' in me.perms %}, every connector could be browsed, no import failed{% endif %}, and none of your tokens expires this week.</p>
 {% endif %}
 </section>
 

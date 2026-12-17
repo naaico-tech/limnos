@@ -149,6 +149,19 @@ def run():
     status, r = go()
     check("after which runs add changed rows again", status == "success" and r["orders"][1].startswith("0 rows"), r)
 
+    def failed_imports():
+        return [(i["source_table"], i["connector"]) for i in call("/")[1]["attention"]["imports"] if i["connector"] == NAME]
+
+    logs = {"table": json.dumps(["public", "logs"])}
+    source(f"REVOKE SELECT ON logs FROM {NAME}_reader")
+    _, body = call(f"/connectors/{cid}/import", logs)
+    check("an import by hand fails once its login can't read the table", bool(body["results"][0]["error"]), body)
+    check("and Home lists it under needs attention", failed_imports() == [("logs", NAME)] and f"{NAME}.public.logs" in html("/"),
+          failed_imports())
+    source(f"GRANT SELECT ON logs TO {NAME}_reader")
+    _, body = call(f"/connectors/{cid}/import", logs)
+    check("until it is imported again", not body["results"][0]["error"] and failed_imports() == [], body)
+
     before = {x["id"] for x in call(f"/projects/{pid}")[1]["runs"]}
     status, body = sync(["orders"], [("orders", "updated_at")], "* * * * *")
     check("saving it again keeps the project", status == 200 and body["id"] == pid, body)

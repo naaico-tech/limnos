@@ -263,17 +263,18 @@ def overview(request: Request, conn: DB, user=need("view")):
         "SELECT extract(epoch FROM date_trunc('hour', now()) - date_trunc('hour', at))::int / 3600 AS h, count(*) AS n "
         "FROM control.statement_log WHERE at >= date_trunc('hour', now()) - interval '23 hours' AND (user_id = %s OR %s) "
         "GROUP BY 1", [user["id"], "platform.admin" in user["perms"]]).fetchall()}
-    failed_projects = {r["project_id"] for r in latest if r["status"] == "failed"}
+    failed_projects = {r["project"] for r in latest if r["status"] == "failed"}
     attention = {
         "sources": conn.execute("SELECT id, name, check_error FROM control.connectors WHERE check_error IS NOT NULL "
                                 "ORDER BY name").fetchall() if "connectors.manage" in user["perms"] else [],
-        # Except those of a project whose latest run failed: that run is listed already.
+        # Except those whose import project's latest run failed, by hand or on schedule: that run is listed already.
         "imports": [i for i in conn.execute(
-            "SELECT i.project_id, i.source_schema, i.source_table, i.error, c.name AS connector, c.id AS connector_id "
+            "SELECT i.lake_schema, i.source_schema, i.source_table, i.error, c.name AS connector, c.id AS connector_id "
             "FROM control.imports i JOIN control.connectors c ON c.name = i.connector WHERE i.error IS NOT NULL "
-            "ORDER BY 5, 2, 3").fetchall() if i["project_id"] not in failed_projects]
+            "ORDER BY 5, 2, 3").fetchall() if connectors.sync_name(i["connector"], i["lake_schema"]) not in failed_projects]
         if "connectors.manage" in user["perms"] else [],
         "tokens": conn.execute("SELECT name, expires_at FROM control.api_tokens WHERE user_id = %s AND session_hash IS NULL "
+                               "AND name NOT LIKE 'worker run %%' "
                                "AND expires_at > now() AND expires_at < now() + interval '7 days' ORDER BY expires_at",
                                [user["id"]]).fetchall()}
     recent = {

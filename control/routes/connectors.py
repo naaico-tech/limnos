@@ -20,7 +20,6 @@ from auth import need
 from db import DB, audit, connect
 from lake import lake_query, lake_tables, lit
 from routes.projects import add_service_account
-from routes.queries import run_query, session_token
 from web import bad, done, page
 
 env = os.environ
@@ -217,7 +216,6 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
 ORDER BY 1, 2 LIMIT %(limit)s
 """
 BROWSE_LIMIT = 5000
-BIG_ROWS = 1_000_000  # an import by hand of at least this many rows, by PostgreSQL's estimate, gets a warning
 
 
 def browse_source(c, secret):
@@ -279,7 +277,7 @@ def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors
     gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
     return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
                 tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
-                error=error, lake_schema="src_" + c["name"], cron=schedule and schedule["cron"], big_rows=BIG_ROWS)
+                error=error, lake_schema="src_" + c["name"], cron=schedule and schedule["cron"])
 
 
 @router.post("/connectors/{cid}/tables")
@@ -370,39 +368,36 @@ def import_targets(conn, cid, tables, schema):
 
 
 def run_import(request, cid, tables, schema, user):
-    """Each table is one CREATE OR REPLACE TABLE … AS, sent through the coordinator as the signed-in user, so their
-    grants and the statement log apply as for any query. A failure stops at that table; the ones before it stay.
-    An import replaces only lake tables it made itself, as control.imports records them."""
-    # shortcut: runs inside the request, so the browser waits for the whole copy; schedule big tables instead.
+    """Queue a run of the source's import project that copies these tables only. It runs through the coordinator as
+    the signed-in user, so their grants and the statement log apply as for any query, and the page needn't wait."""
     with connect() as conn:
         c, schema, targets = import_targets(conn, cid, tables, schema)
         not_mounted(c["name"], tables)
-        token = session_token(conn, request, user)
-        try:
-            run_query(token, f"CREATE SCHEMA IF NOT EXISTS {quoted('lake', schema)}")
-        except Exception as e:
-            bad(f"Could not create lake.{schema}: " + str(e).splitlines()[0])
-        results = []
-        for s, t, n in targets:
-            target = quoted("lake", schema, n)
-            try:
-                run_query(token, f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {quoted(c['name'], s, t)}")
-                rows, error = run_query(token, f"SELECT count(*) FROM {target}")[1][0][0], None
-            except Exception as e:
-                rows, error = None, (str(e).strip().splitlines() or [type(e).__name__])[0]
-            # A failed run keeps the last good row count and time: CREATE OR REPLACE left that copy in place.
-            conn.execute("INSERT INTO control.imports (connector, source_schema, source_table, lake_schema, lake_table, "
-                         "rows, error, imported_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-                         "ON CONFLICT (lake_schema, lake_table) DO UPDATE SET error = EXCLUDED.error, "
-                         "imported_by = EXCLUDED.imported_by, rows = coalesce(EXCLUDED.rows, control.imports.rows), "
-                         "imported_at = CASE WHEN EXCLUDED.error IS NULL THEN now() ELSE control.imports.imported_at END",
-                         [c["name"], s, t, schema, n, rows, error, user["username"]])
-            results.append({"source": f"{s}.{t}", "lake": f"lake.{schema}.{n}", "rows": rows, "error": error})
-            if error:
-                break
-        audit(conn, user["username"], "connector.import", c["name"], schema=schema,
-              tables=[r["lake"] for r in results if not r["error"]], failed=[r["lake"] for r in results if r["error"]])
-    return done(request, f"/connectors/{cid}/tables", results=results)
+        with conn.transaction():
+            pid = import_project(conn, c["name"], schema, user)
+            ids = [conn.execute("INSERT INTO control.imports AS i (connector, source_schema, source_table, lake_schema, "
+                                "lake_table, imported_by) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (lake_schema, "
+                                "lake_table) DO UPDATE SET connector = i.connector RETURNING id",
+                                [c["name"], s, t, schema, n, user["username"]]).fetchone()["id"] for s, t, n in targets]
+            rid = conn.execute("INSERT INTO control.runs (project_id, requested_by, run_as, tables) VALUES (%s, %s, %s, %s) "
+                               "RETURNING id", [pid, user["username"], user["id"], ids]).fetchone()["id"]
+            audit(conn, user["username"], "connector.import", c["name"], schema=schema, run=rid,
+                  tables=[f"lake.{schema}.{n}" for *_, n in targets])
+    return done(request, f"/runs/{rid}", id=rid)
+
+
+def import_project(conn, connector, schema, user):
+    """The id of the project that copies a source's tables into one lake schema, made without a schedule if new."""
+    name = sync_name(connector, schema)
+    p = conn.execute("SELECT id, kind FROM control.projects WHERE name = %s", [name]).fetchone()
+    if p and p["kind"] != "import":
+        raise HTTPException(409, f"A project named {name} exists and is not an import")
+    if p:
+        return p["id"]
+    pid = conn.execute("INSERT INTO control.projects (name, kind, git_url, git_ref, target_schema) "
+                       "VALUES (%s, 'import', '', '', %s) RETURNING id", [name, schema]).fetchone()["id"]
+    add_service_account(conn, user["username"], pid, name, "import")
+    return pid
 
 
 def sync_name(connector, schema):
@@ -452,17 +447,9 @@ def save_sync(request, cid, tables, schema, updated, cron_expr, user):
                 keys[s, t] = [x["name"] for x in found["columns"] if x["key"]]
         name = sync_name(c["name"], schema)
         with conn.transaction():
-            p = conn.execute("SELECT id, kind FROM control.projects WHERE name = %s", [name]).fetchone()
-            if p and p["kind"] != "import":
-                raise HTTPException(409, f"A project named {name} exists and is not an import")
-            if p:
-                pid = p["id"]
-                conn.execute("UPDATE control.imports SET project_id = NULL, error = NULL WHERE project_id = %s", [pid])
-                conn.execute("DELETE FROM control.schedules WHERE project_id = %s", [pid])
-            else:
-                pid = conn.execute("INSERT INTO control.projects (name, kind, git_url, git_ref, target_schema) "
-                                   "VALUES (%s, 'import', '', '', %s) RETURNING id", [name, schema]).fetchone()["id"]
-                add_service_account(conn, user["username"], pid, name, "import")
+            pid = import_project(conn, c["name"], schema, user)
+            conn.execute("UPDATE control.imports SET project_id = NULL, error = NULL WHERE project_id = %s", [pid])
+            conn.execute("DELETE FROM control.schedules WHERE project_id = %s", [pid])
             for s, t, n in targets:
                 conn.execute(
                     "INSERT INTO control.imports AS i (connector, source_schema, source_table, lake_schema, lake_table, "

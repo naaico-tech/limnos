@@ -72,7 +72,7 @@ restore: ## Restore the catalog database from the lake bucket: BACKUP=<file name
 	  key=$${BACKUP:+backups/catalog/$$BACKUP}; \
 	  key=$${key:-$$(aws s3api list-objects-v2 --bucket "$$LAKE_BUCKET" --prefix backups/catalog/ --query "sort_by(Contents, &Key)[-1].Key" --output text)}; \
 	  aws s3 cp "s3://$$LAKE_BUCKET/$$key" /backup/restore.dump'
-	$(COMPOSE) run --rm --no-deps --entrypoint pg_restore backup-dump --clean --if-exists --single-transaction -d ducklake /backup/restore.dump
+	$(COMPOSE) run --rm --no-deps --entrypoint pg_restore backup-dump --clean --if-exists --no-privileges --single-transaction -d ducklake /backup/restore.dump
 	$(MAKE) up
 
 logs: ## Follow the stack's logs

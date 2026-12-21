@@ -32,7 +32,7 @@ To restore the latest backup, or a named one with `BACKUP=ducklake-20261205T1840
 make restore
 ```
 
-`make restore` stops every service that uses the catalog, downloads the backup, and replaces the catalog's tables with `pg_restore --clean --single-transaction`. It then runs `make up`. If the restore fails, nothing is changed; run `make up` to start the services again.
+`make restore` stops every service that uses the catalog, downloads the backup, and replaces the catalog's tables with `pg_restore --clean --single-transaction`. It then runs `make up`. The restore leaves out the dump's grants, so it works in an empty database: the control plane gives the gateway's login its grants again when it starts. If the restore fails, nothing is changed; run `make up` to start the services again.
 
 ### On Kubernetes
 

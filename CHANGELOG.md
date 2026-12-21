@@ -4,7 +4,7 @@ All notable changes to Limnos are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
-- **Imports:** a PostgreSQL source's tables can be copied into the lake from its Tables page, by hand or [on a schedule](docs/connectors.md#on-a-schedule). A scheduled import is a project whose runs replace each copy, or add only the rows changed by a last-updated column you nominate. Home lists imports that failed, and the Tables page warns before a large one. The admin panel's dbt projects page is now called Projects.
+- **Imports:** a PostgreSQL source's tables can be copied into the lake from its Tables page, by hand or [on a schedule](docs/connectors.md#on-a-schedule). A scheduled import is a project whose runs replace each copy, or add only the rows changed by a last-updated column you nominate. An import by hand is a run too, on a worker, as the user who asked for it, so the page doesn't wait for the copy. Home lists imports that failed. The admin panel's dbt projects page is now called Projects.
 - **Images:** container images are published only when a GitHub release is published, tagged with its version (`0.2.0`, `0.2` and `latest`; `X` too from 1.0.0 on). Pushes to `master` no longer publish images tagged with the commit SHA, and pushing a tag alone publishes nothing.
 
 ## [0.1.0] - 2026-12-12

@@ -152,15 +152,34 @@ def run():
     def failed_imports():
         return [(i["source_table"], i["connector"]) for i in call("/")[1]["attention"]["imports"] if i["connector"] == NAME]
 
-    logs = {"table": json.dumps(["public", "logs"])}
+    def by_hand(*tables):
+        status, body = call(f"/connectors/{cid}/import", {"table": [json.dumps(["public", t]) for t in tables],
+                                                          "schema": LAKE})
+        return finished(body["id"]) if status == 200 else (status, body)
+
+    def newest_copy(by=None):  # of plain, in the statement log: the gateway writes it every few seconds
+        return next((q for q in call("/queries")[1]["history"] if f'"{LAKE}"."plain"' in q["sql"]
+                     and by in (None, q["username"])), {})
+
+    before = newest_copy().get("id", 0)
+    status, r = by_hand("plain")
+    check("an import by hand is a run of the same project that copies only the ticked tables",
+          status == "success" and list(r) == ["plain"] and call(f"/projects/{pid}")[1]["runs"][0]["requested_by"] == "admin",
+          (status, r))
+    deadline = time.time() + 30
+    while (copied := newest_copy("admin")).get("id", 0) <= before and time.time() < deadline:
+        time.sleep(1)
+    check("as the user who asked, with a token of the run's", copied.get("id", 0) > before, copied)
     source(f"REVOKE SELECT ON logs FROM {NAME}_reader")
-    _, body = call(f"/connectors/{cid}/import", logs)
-    check("an import by hand fails once its login can't read the table", bool(body["results"][0]["error"]), body)
-    check("and Home lists it under needs attention", failed_imports() == [("logs", NAME)] and f"{NAME}.public.logs" in html("/"),
-          failed_imports())
+    status, r = by_hand("logs")
+    check("an import by hand fails once its login can't read the table", status == "failed" and r["logs"][0] == "error", r)
+    check("and Home lists the failed run, not the table as well", failed_imports() == [], failed_imports())
+    status, r = by_hand("plain")
+    check("once a later run succeeds, Home lists the table", status == "success" and failed_imports() == [("logs", NAME)]
+          and f"{NAME}.public.logs" in html("/"), failed_imports())
     source(f"GRANT SELECT ON logs TO {NAME}_reader")
-    _, body = call(f"/connectors/{cid}/import", logs)
-    check("until it is imported again", not body["results"][0]["error"] and failed_imports() == [], body)
+    status, r = by_hand("logs")
+    check("until it is imported again", status == "success" and failed_imports() == [], (status, r))
 
     before = {x["id"] for x in call(f"/projects/{pid}")[1]["runs"]}
     status, body = sync(["orders"], [("orders", "updated_at")], "* * * * *")

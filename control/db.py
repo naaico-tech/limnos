@@ -52,6 +52,9 @@ ALTER TABLE control.projects ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT
 ALTER TABLE control.runs
     ADD COLUMN IF NOT EXISTS requested_by text,
     ADD COLUMN IF NOT EXISTS retry_of bigint REFERENCES control.runs (id);
+ALTER TABLE control.runs  -- set for an import by hand: it copies only these control.imports rows, with this user's grants
+    ADD COLUMN IF NOT EXISTS run_as bigint,
+    ADD COLUMN IF NOT EXISTS tables bigint[];
 CREATE TABLE IF NOT EXISTS control.users (
     id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     username             text NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),

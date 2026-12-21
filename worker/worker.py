@@ -111,8 +111,7 @@ WITH t AS (UPDATE control.api_tokens SET expires_at = now() + %(stale)s WHERE id
 UPDATE control.runs SET heartbeat_at = now() WHERE id = %(run)s
 """
 # A run token whose worker died before deleting it: expired already, so this is only tidying.
-EXPIRED_TOKENS = ("DELETE FROM control.api_tokens t USING control.users u WHERE u.id = t.user_id AND u.kind = 'service' "
-                  "AND t.name LIKE 'worker run %' AND t.expires_at < now()")
+EXPIRED_TOKENS = "DELETE FROM control.api_tokens WHERE name LIKE 'worker run %' AND expires_at < now()"
 SEEN = "UPDATE control.workers SET seen_at = now() WHERE worker = %s"
 
 # The project's service account and its grants, from the control plane's tables.
@@ -134,11 +133,11 @@ ARTIFACTS = ("manifest.json", "run_results.json")  # what dbt writes to target/ 
 
 def setup(conn):
     """Wait until the control plane has created the queue tables, then record this worker and its versions.
-    It waits for control.imports.project_id, the newest column it uses, so a worker that starts before the
+    It waits for control.runs.tables, the newest column it uses, so a worker that starts before the
     control plane, or before an upgraded one, waits rather than failing."""
     waited = False
     while not conn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'control' "
-                           "AND table_name = 'imports' AND column_name = 'project_id'").fetchone():
+                           "AND table_name = 'runs' AND column_name = 'tables'").fetchone():
         if not waited:
             print("waiting for the control plane to create the queue tables", flush=True)
             waited = True
@@ -246,20 +245,23 @@ def refusal(conn, project_id, cwd, env, dbt, target):
     return None
 
 
-def run_token(conn, run_id, project_id, token):
-    """A new token for the project's service account, for this run only, or None if it has no account. It is
-    never logged: dbt gets it as DBT_ENV_SECRET_LIMNOS_TOKEN, which dbt masks in its output and lets only the
-    profile read. Its row lives in control.api_tokens like a CI token's, so the gateway accepts it with the
-    account's grants. It expires STALE from now, the heartbeat keeps pushing that out, and the worker deletes the
-    row once dbt is done (token["id"]); the gateway may honour a deleted token for its cache time (30 s) more."""
+def run_token(conn, run_id, token):
+    """A new token for the run's account, for this run only, or None if it has none: the user who asked for an import by
+    hand, so their grants apply, else the project's service account. It is never logged: dbt gets it as
+    DBT_ENV_SECRET_LIMNOS_TOKEN, which dbt masks in its output and lets only the profile read. Its row lives in
+    control.api_tokens like a CI token's, so the gateway accepts it with the account's grants. It expires STALE from
+    now, the heartbeat keeps pushing that out, and the worker deletes the row once dbt is done (token["id"]); the
+    gateway may honour a deleted token for its cache time (30 s) more."""
     if not conn.execute("SELECT to_regclass('control.api_tokens')").fetchone()[0]:
         return None
     secret = "dh_" + secrets.token_urlsafe(32)
     row = conn.execute("INSERT INTO control.api_tokens (user_id, name, token_hash, hint, expires_at) "
-                       "SELECT service_user_id, %s, %s, %s, now() + %s FROM control.projects "
-                       "WHERE id = %s AND service_user_id IS NOT NULL RETURNING id",
+                       "SELECT u.id, %s, %s, %s, now() + %s FROM control.runs r "
+                       "JOIN control.projects p ON p.id = r.project_id "
+                       "JOIN control.users u ON u.id = coalesce(r.run_as, p.service_user_id) AND NOT u.disabled "
+                       "WHERE r.id = %s RETURNING id",
                        [f"worker run {run_id}", hashlib.sha256(secret.encode()).digest(), secret[:7], STALE,
-                        project_id]).fetchone()
+                        run_id]).fetchone()
     if row is None:
         return None
     token["id"] = row[0]
@@ -279,7 +281,7 @@ def execute(log, conn, tmp, run_id, token, project_id, git_url, git_ref, target_
 
     env, target = {**os.environ, "DBT_TARGET_SCHEMA": target_schema}, "lake"
     if not DIRECT:
-        if not (secret := run_token(conn, run_id, project_id, token)):
+        if not (secret := run_token(conn, run_id, token)):
             log.append("Refused before dbt build: the project has no service account yet to run as through the "
                        "gateway (the control plane creates one when it starts).\n")
             return False, None
@@ -316,9 +318,12 @@ def execute(log, conn, tmp, run_id, token, project_id, git_url, git_ref, target_
     return ok, list(results.values()) or None
 
 
+# The project's tables, or those of an import by hand.
 IMPORTS = """
-SELECT id, connector, source_schema, source_table, lake_table, updated_column, key_columns, rows IS NOT NULL AS made, reload
-FROM control.imports WHERE project_id = %s ORDER BY source_schema, source_table
+SELECT i.id, i.connector, i.source_schema, i.source_table, i.lake_table, i.updated_column, i.key_columns,
+       i.rows IS NOT NULL AS made, i.reload
+FROM control.imports i JOIN control.runs r ON r.id = %s
+WHERE coalesce(i.id = ANY (r.tables), i.project_id = r.project_id) ORDER BY i.source_schema, i.source_table
 """
 # A failed copy keeps the last good row count and time, since the copy itself is still that one. reload is cleared
 # only by a run that saw it set.
@@ -335,12 +340,13 @@ def execute_import(log, conn, tmp, run_id, token, project_id, _url, _ref, schema
     """Copy the project's source tables into the lake with import_tables.py, through the gateway with a run token, so
     the gateway checks the service account's grants. Returns (ok, per-table results or None), as execute does."""
     with conn.cursor(row_factory=dict_row) as cur:
-        tables = cur.execute(IMPORTS, [project_id]).fetchall()
+        tables = cur.execute(IMPORTS, [run_id]).fetchall()
     if not tables:
         log.append("Nothing to copy: this import has no tables left. Its source was probably deleted.\n")
         return False, None
-    if not (secret := run_token(conn, run_id, project_id, token)):
-        log.append("Refused: the project has no service account yet to run as through the gateway.\n")
+    if not (secret := run_token(conn, run_id, token)):
+        log.append("Refused: no account to run as through the gateway: the project has no service account, or the "
+                   "user who asked for the import is disabled or gone.\n")
         return False, None
     env = {**{k: v for k, v in os.environ.items() if k in GATEWAY_ENV}, "LIMNOS_TOKEN": secret}
     job, out, results = Path(tmp, "job.json"), Path(tmp, "target", "run_results.json"), None

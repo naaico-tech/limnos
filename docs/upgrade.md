@@ -83,11 +83,15 @@ kubectl -n limnos delete statefulset limnos-quack
 
 0.2.0 also makes an external PostgreSQL and bucket the default. A release that used the bundled ones must keep them: add `-f values-trial.yaml`, or set `postgresql.enabled=true,s3.enabled=true`.
 
-### From chart 0.2.0
+### From chart 0.2.0 before Limnos 0.1.0
 
-The next chart makes dbt optional. Nothing needs doing before the upgrade; what changes:
+Chart 0.2.0 made dbt optional before Limnos 0.1.0 was released, without a new chart version. A release installed before that change needs nothing done before the upgrade; what changes:
 
 - **The control plane creates the queue tables** (`control.projects`, `control.runs`, `control.workers`), not the worker, and adds a `kind` column to projects (existing projects become `dbt`). New workers wait for that column, so queued runs wait until the new control plane has started. The control plane no longer waits for a worker.
 - **`dbt.manage` is now `projects.manage`** (*Create projects and schedules*), and *Run and retry dbt jobs* is now *Run and retry projects*. The upgrade renames the permission in every role. For one release the control plane still reads `dbt.manage` as `projects.manage`, so a role saved by an old control plane pod during the rollout keeps working.
 - **`worker.enabled`** (default `true`). Set it to `false` to run without dbt workers: no worker Deployment, autoscaler, network policy or `helm test` worker pod. Projects can still be added and runs queued, but nothing runs them, and Settings says no worker has started.
 - **Connectors** (`connectors.manage`, which Platform admin carries). Their passwords and keys are encrypted with a new secret, `connector-key`, generated on upgrade and kept after (or set `secrets.connectorKey`). Back it up with the catalog. With Compose, run `make init` once to add `CONNECTOR_KEY` to an existing `deploy/compose/.env`; until then connectors can be saved only without secrets.
+
+### From chart 0.2.0 (Limnos 0.1.0)
+
+Chart 0.3.0 runs Limnos 0.2.0. Nothing needs doing before the upgrade. The control plane adds the tables and columns for imports when it starts. Workers from 0.1.0 claim only dbt runs, so import runs wait for the new workers.

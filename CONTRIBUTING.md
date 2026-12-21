@@ -1,6 +1,6 @@
 # Contributing to Limnos
 
-Thanks for taking a look. Limnos is young: 0.1.0 is its first release and the design still moves, so the most useful contributions right now are bug reports from trying the development stack, and small, focused pull requests.
+Thanks for taking a look. Limnos is young and its design still moves, so the most useful contributions right now are bug reports from trying the development stack, and small, focused pull requests.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security problem, don't open an issue: see [SECURITY.md](SECURITY.md).
 

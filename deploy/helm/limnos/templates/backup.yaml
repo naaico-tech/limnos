@@ -112,7 +112,7 @@ spec:
                 {{- include "limnos.securityContext" . | nindent 16 }}
               env:
                 {{- include "limnos.pgClientEnv" . | nindent 16 }}
-              command: [pg_restore, --clean, --if-exists, --single-transaction, -d, "$(PGDATABASE)", /backup/restore.dump]
+              command: [pg_restore, --clean, --if-exists, --no-privileges, --single-transaction, -d, "$(PGDATABASE)", /backup/restore.dump]
               resources:
                 {{- toYaml .Values.backup.resources | nindent 16 }}
               volumeMounts:

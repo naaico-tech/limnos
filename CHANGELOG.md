@@ -4,7 +4,10 @@ All notable changes to Limnos are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 - **Imports:** a PostgreSQL source's tables can be copied into the lake from its Tables page, by hand or [on a schedule](docs/connectors.md#on-a-schedule). A scheduled import is a project whose runs replace each copy, or add only the rows changed by a last-updated column you nominate. An import by hand is a run too, on a worker, as the user who asked for it, so the page doesn't wait for the copy. Home lists imports that failed. The admin panel's dbt projects page is now called Projects.
+- **Restores:** a catalog backup now restores into an empty database, such as the shadow copy in the [upgrade runbook](docs/upgrade.md). The restore used to fail on the dump's grants to the gateway's login, which an empty database lacks; it now leaves them out, and the control plane grants them again when it starts.
 - **Images:** container images are published only when a GitHub release is published, tagged with its version (`0.2.0`, `0.2` and `latest`; `X` too from 1.0.0 on). Pushes to `master` no longer publish images tagged with the commit SHA, and pushing a tag alone publishes nothing.
 
 ## [0.1.0] - 2026-12-12
@@ -33,5 +36,6 @@ Known limits and upgrade notes:
 - A Quack server short on memory fails a statement with an Out of Memory error; the gateway doesn't hold statements back by memory.
 - The Compose stack's development CA is replaced once if it lacks key usage, which Python 3.13 and later require: run `make ca` again afterwards to give clients the new certificate.
 
-[Unreleased]: https://github.com/naaico-tech/limnos/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/naaico-tech/limnos/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/naaico-tech/limnos/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/naaico-tech/limnos/releases/tag/v0.1.0

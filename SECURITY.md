@@ -10,7 +10,7 @@ We aim to acknowledge a report within a week, keep you updated while we fix it, 
 
 ## Supported versions
 
-Limnos has no release yet. Until it does, fixes go to `master` only. After 0.1.0, fixes go to the latest release.
+Fixes go to the latest release, and to `master`.
 
 ## What counts
 

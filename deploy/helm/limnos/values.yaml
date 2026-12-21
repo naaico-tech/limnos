@@ -32,7 +32,7 @@ quack:
   #    resources: {requests: {cpu: "1", memory: 3Gi}, limits: {cpu: "2", memory: 4Gi}}
   image:
     repository: ghcr.io/naaico-tech/limnos-quack
-    tag: "0.1.0"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   # Add Quack servers to a pool while its statements queue, and remove them once idle (each pool runs
   # between its replicas and maxReplicas; a pool can set its own maxReplicas). Needs KEDA and a
@@ -110,7 +110,7 @@ gateway:
     password: ""
   image:
     repository: ghcr.io/naaico-tech/limnos-gateway
-    tag: "0.1.0"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -146,7 +146,7 @@ worker:
   terminationGracePeriodSeconds: 900
   image:
     repository: ghcr.io/naaico-tech/limnos-worker
-    tag: "0.1.0"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -181,7 +181,7 @@ control:
     label: single sign-on
   image:
     repository: ghcr.io/naaico-tech/limnos-control
-    tag: "0.1.0"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -282,18 +282,18 @@ tests:
   gateway:
     image:
       repository: limnos/gateway-smoke
-      tag: "0.1.0"
+      tag: "0.2.0"
       pullPolicy: IfNotPresent
   worker:
     image:
       repository: limnos/worker-smoke
-      tag: "0.1.0"
+      tag: "0.2.0"
       pullPolicy: IfNotPresent
   # Built from control/smoke with examples/ copied to /examples (see `make kind-smoke`).
   control:
     image:
       repository: limnos/control-smoke
-      tag: "0.1.0"
+      tag: "0.2.0"
       pullPolicy: IfNotPresent
 
 # The catalog database. Production: an external PostgreSQL 17 at host:port with the database and

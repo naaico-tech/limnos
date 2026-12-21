@@ -16,7 +16,7 @@ Limnos runs on Docker Compose or Kubernetes and gives a team:
 - optional scheduled dbt runs against the same lake;
 - a central admin panel for users, roles, servers and projects.
 
-> **Status: 0.1.0 is the first release.** Limnos is young, so expect changes between minor versions; the [changelog](CHANGELOG.md) says how to upgrade. The [release notes](https://github.com/naaico-tech/limnos/releases/tag/v0.1.0) list what's in it and its known limits. The stack is a DuckLake catalog in PostgreSQL, S3-compatible storage, locked-down Quack servers, a Flight SQL gateway that checks every statement against the caller's grants, optional dbt workers and an admin panel. Images for linux/amd64 and linux/arm64 are on ghcr.io, and [docs/kubernetes.md](docs/kubernetes.md) covers the Helm chart.
+> **Status: 0.2.0 is the latest release.** Limnos is young, so expect changes between minor versions; the [changelog](CHANGELOG.md) says how to upgrade. The [release notes](https://github.com/naaico-tech/limnos/releases) list what each release contains and its known limits. The stack is a DuckLake catalog in PostgreSQL, S3-compatible storage, locked-down Quack servers, a Flight SQL gateway that checks every statement against the caller's grants, optional dbt workers and an admin panel. Images for linux/amd64 and linux/arm64 are on ghcr.io, and [docs/kubernetes.md](docs/kubernetes.md) covers the Helm chart.
 
 ## Architecture
 
